@@ -11,6 +11,9 @@ import urllib.request
 def request_json(method, url, payload=None, token=None, timeout=30):
     data = None
     headers = {"Accept": "application/json"}
+    protocol_version = os.environ.get("ALP_BACKUP_WINDOWS_PROTOCOL_VERSION", "").strip()
+    if protocol_version:
+        headers.update({"X-ALP-Platform": "windows", "X-ALP-Version": protocol_version})
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json; charset=utf-8"

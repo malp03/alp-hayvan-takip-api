@@ -126,6 +126,12 @@ class IslemGecmisi(Base):
     hedef_id = Column(String, nullable=True)
 
 
+class HayvanSilmeKaydi(Base):
+    __tablename__ = "hayvan_silme_kayitlari"
+
+    hayvan_id = Column(String, primary_key=True)
+
+
 class TohumlamaSecenegi(Base):
     __tablename__ = "tohumlama_secenekleri"
     __table_args__ = (UniqueConstraint("ciftlik_id", "tur", "ad_anahtari"),)
@@ -160,7 +166,7 @@ class SutKaydi(Base):
     surum = Column(String, nullable=False, default=generate_uuid)
 
 
-for model in (TohumlamaSecenegi, HayvanOlay, SutKaydi):
+for model in (HayvanSilmeKaydi, TohumlamaSecenegi, HayvanOlay, SutKaydi):
     event.listen(
         model.__table__, "after_create",
         DDL("ALTER TABLE %(fullname)s ENABLE ROW LEVEL SECURITY").execute_if(dialect="postgresql"),

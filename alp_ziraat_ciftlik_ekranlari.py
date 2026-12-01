@@ -2,7 +2,9 @@ import threading
 import tkinter as tk
 from urllib.parse import urlencode
 from datetime import date, datetime
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from alp_ziraat_export import export_rows_to_excel, export_rows_to_pdf
 
 
 class CiftlikEkEkranlari:
@@ -432,30 +434,48 @@ class CiftlikEkEkranlari:
         kayitlar = {}
         durum = {}
         istek_no = 0
-        ay_label = ttk.Label(bar)
+        ay_secici = ttk.Combobox(bar, state="readonly", width=12)
+        yuklenen_ciftlik = None
         yol = None
 
-        def doldur(veri):
+        def litre_metni(litre):
+            metin = f"{litre:.3f}"
+            return (metin[:-1] if metin.endswith("0") else metin).replace(".", ",")
+
+        def doldur(veri, ciftlik, secilecek):
+            nonlocal ay, yuklenen_ciftlik
+            if veri.get("ay"):
+                ay = date.fromisoformat(f"{veri['ay']}-01")
+            yuklenen_ciftlik = ciftlik
+            aylar = {ay.strftime("%Y-%m"), date.today().strftime("%Y-%m"), *veri.get("kayitli_aylar", [])}
+            ay_secici.configure(values=[
+                date.fromisoformat(f"{kayitli_ay}-01").strftime("%m/%Y")
+                for kayitli_ay in sorted(aylar, reverse=True)
+            ])
+            ay_secici.set(ay.strftime("%m/%Y"))
             durum.clear()
             durum.update(veri)
             tablo.delete(*tablo.get_children())
             kayitlar.clear()
-            ozet.configure(text=f"Bugünkü sağmal: {veri['guncel_sagmal_sayisi']}   |   "
+            ozet.configure(text=f"{len(veri['kayitlar'])} günlük kayıt   |   Bugünkü sağmal: {veri['guncel_sagmal_sayisi']}   |   "
                                 f"Aylık toplam: {self._ek_sayi(veri['toplam_litre'])} L   |   "
                                 f"Aylık verim: {self._ek_sayi(veri['ortalama_verim'])} L/inek")
             for k in veri["kayitlar"]:
                 kayitlar[k["id"]] = k
                 tablo.insert("", "end", iid=k["id"], tags=("sapma",) if k["uyari"] else (), values=(
-                    self._ek_tarih(k["tarih"]), self._ek_sayi(k["litre"]), k["sagmal_sayisi"],
+                    self._ek_tarih(k["tarih"]), litre_metni(k["litre"]), k["sagmal_sayisi"],
                     self._ek_sayi(k["verim"]), self._ek_sayi(k["sapma_yuzde"]) + "%" if k["sapma_yuzde"] is not None else "-",
                     "Sürü sağlık ve sağım kontrollerini yapın" if k["uyari"] else "-",
                 ))
+            if secilecek in kayitlar:
+                tablo.selection_set(secilecek)
+                tablo.see(secilecek)
 
-        def yenile():
+        def yenile(*, ilk_acilis=False, yeni_kayit=None):
             nonlocal istek_no, yol
             istek_no += 1
             no = istek_no
-            ay_label.configure(text=ay.strftime("%m/%Y"))
+            ay_secici.set(ay.strftime("%m/%Y"))
             ciftlik = self.ek_kayit_ciftlik_id()
             yol = None
             kayitlar.clear()
@@ -465,10 +485,21 @@ class CiftlikEkEkranlari:
                 ozet.configure(text="Süt kayıtları için çevrimiçi giriş yapın ve bir çiftlik seçin.")
                 return
             yol = f"/api/ciftlikler/{self.api_ref(ciftlik)}/sut-kayitlari"
-            ozet.configure(text="Süt kayıtları yükleniyor…")
-            self.ek_kayit_istegi(kart, "GET", f"{yol}?ay={ay:%Y-%m}",
-                                 lambda veri: no == istek_no and doldur(veri),
-                                 hata=lambda mesaj: no == istek_no and ozet.configure(text=mesaj))
+            sorgu = {"ay": f"{ay:%Y-%m}"}
+            if ilk_acilis and yuklenen_ciftlik != ciftlik:
+                sorgu["son_kayit_ayina_gec"] = "true"
+            secilecek = (yeni_kayit or {}).get("id")
+            onay = (f"{self._ek_tarih(yeni_kayit['tarih'])} · {yeni_kayit['litre']} L kaydedildi. "
+                    if yeni_kayit else "")
+            ozet.configure(text=f"{onay}Süt kayıtları yükleniyor…")
+            self.ek_kayit_istegi(kart, "GET", f"{yol}?{urlencode(sorgu)}",
+                                 lambda veri: no == istek_no and doldur(veri, ciftlik, secilecek),
+                                 hata=lambda mesaj: no == istek_no and ozet.configure(text=f"{onay}{mesaj}"))
+
+        def ay_secildi(_event):
+            nonlocal ay
+            ay = datetime.strptime(ay_secici.get(), "%m/%Y").date()
+            yenile()
 
         def ay_degistir(adim):
             nonlocal ay
@@ -481,12 +512,96 @@ class CiftlikEkEkranlari:
             secim = tablo.selection()
             return kayitlar.get(secim[0]) if secim else None
 
+        def sut_raporu_al(format_adi):
+            if yuklenen_ciftlik != self.ek_kayit_ciftlik_id() or not kayitlar:
+                return messagebox.showinfo("Süt Raporu", "Bu ay için raporlanacak süt kaydı yok.", parent=self.root)
+            donem = ay.strftime("%m/%Y")
+            metadata = self.export_metadata_olustur("Aylık süt üretimi") + [
+                ("Dönem", donem),
+                ("Toplam süt (L)", litre_metni(durum["toplam_litre"])),
+                ("Ortalama verim (L/inek)", self._ek_sayi(durum["ortalama_verim"])),
+            ]
+            excel = format_adi == "xlsx"
+            satirlar = []
+            for kayit in sorted(kayitlar.values(), key=lambda k: k["tarih"]):
+                gun = date.fromisoformat(kayit["tarih"])
+                satirlar.append([
+                    gun if excel else gun.strftime("%d/%m/%Y"),
+                    kayit["litre"] if excel else litre_metni(kayit["litre"]),
+                    kayit["sagmal_sayisi"],
+                    kayit["verim"] if excel else self._ek_sayi(kayit["verim"]),
+                    kayit["sapma_yuzde"] if excel else self._ek_sayi(kayit["sapma_yuzde"]),
+                    "Verim sapması" if kayit["uyari"] else "-",
+                ])
+            rapor_dosyasi_kaydet("Aylık Süt Raporu", "Sut_Raporu", format_adi, donem,
+                                ("Tarih", "Toplam süt (L)", "Sağmal", "L/inek", "Sapma (%)", "Uyarı"),
+                                satirlar, metadata)
+
+        def isletme_raporu_al(format_adi):
+            ciftlik = self.ek_kayit_ciftlik_id()
+            if not ciftlik or not getattr(self, "api_token", None):
+                return messagebox.showinfo("İşletme Raporu", "Çevrimiçi giriş yapın ve bir çiftlik seçin.", parent=self.root)
+            donem = ay.strftime("%m/%Y")
+
+            def disa_aktar(veri):
+                if not veri["hayvanlar"]:
+                    return messagebox.showinfo("İşletme Raporu", "Raporlanacak hayvan kaydı yok.", parent=self.root)
+                metadata = [
+                    ("Çiftlik", veri["ciftlik_ad"]),
+                    ("Tohumlama dönemi", donem),
+                    ("Sürü durumu tarihi", self._ek_tarih(veri["bugun"])),
+                    ("Tohumlama sonucu",
+                     f"{veri['tohumlama']} toplam / {veri['pozitif']} pozitif / {veri['negatif']} negatif / "
+                     f"{veri['bekleyen']} bekleyen"),
+                    ("Başarı oranı", f"{self._ek_sayi(veri['basari_yuzde'])} % (pozitif / sonuçlanan)"
+                     if veri["basari_yuzde"] is not None else "Sonuçlanmış kayıt yok"),
+                ]
+                for alan, ad in (("sgs", "Ortalama SGS"), ("bos_gun", "Ortalama boş gün"),
+                                 ("servis_gunu", "Ortalama servis süresi")):
+                    ozet_sure = veri["sureler"][alan]
+                    deger = self._ek_sayi(ozet_sure["ortalama"])
+                    metadata.append((ad, f"{deger} gün / {ozet_sure['hayvan_sayisi']} hayvan" if deger != "-" else "-"))
+                satirlar = []
+                for h in veri["hayvanlar"]:
+                    dogum = date.fromisoformat(h["son_dogum"]) if h["son_dogum"] else None
+                    satirlar.append([
+                        h["kupe"], h["durum"],
+                        dogum if format_adi == "xlsx" else self._ek_tarih(h["son_dogum"]),
+                        h["sgs"], h["bos_gun"], h["servis_gunu"], h["tohumlama"],
+                        h["pozitif"], h["negatif"], h["bekleyen"],
+                    ])
+                rapor_dosyasi_kaydet("Süt İşletmesi Raporu", "Sut_Isletmesi_Raporu", format_adi, donem,
+                                    ("Küpe", "Durum", "Son doğum", "SGS", "Boş gün", "Servis günü",
+                                     "Tohumlama", "Pozitif", "Negatif", "Bekleyen"), satirlar, metadata)
+
+            self.ek_kayit_istegi(kart, "GET",
+                                 f"/api/ciftlikler/{self.api_ref(ciftlik)}/sut-kayitlari/isletme-raporu?ay={ay:%Y-%m}",
+                                 disa_aktar)
+
+        def rapor_dosyasi_kaydet(baslik, dosya_adi, format_adi, donem, kolonlar, satirlar, metadata):
+            excel = format_adi == "xlsx"
+            hedef = filedialog.asksaveasfilename(
+                parent=self.root, title=f"{baslik} Kaydet",
+                initialfile=f"ALP_Ziraat_{dosya_adi}_{donem[3:]}-{donem[:2]}.{format_adi}",
+                defaultextension=f".{format_adi}",
+                filetypes=[("Excel" if excel else "PDF", f"*.{format_adi}")],
+            )
+            if not hedef:
+                return
+            try:
+                aktar = export_rows_to_excel if excel else export_rows_to_pdf
+                aktar(hedef, f"ALP Ziraat {baslik}" if excel else baslik, kolonlar, satirlar,
+                      subtitle=donem, metadata=metadata, sheet_name=baslik)
+                messagebox.showinfo("Rapor Kaydedildi", hedef, parent=self.root)
+            except Exception as hata:
+                messagebox.showerror("Rapor Kaydedilemedi", str(hata), parent=self.root)
+
         def form(kayit=None):
             if not yol or not durum:
                 return
             k = kayit or {}
             bugun = date.fromisoformat(durum["bugun"])
-            tarih = k.get("tarih") or (bugun if (bugun.year, bugun.month) == (ay.year, ay.month) else ay).isoformat()
+            tarih = k.get("tarih") or bugun.isoformat()
             alanlar = [
                 ("litre", "Günlük toplam süt (litre)", str(k.get("litre", ""))),
                 ("sagmal_sayisi", f"Sağmal sayısı (bugün boşsa otomatik: {durum['guncel_sagmal_sayisi']})",
@@ -506,14 +621,15 @@ class CiftlikEkEkranlari:
                 def kaydedildi(sonuc):
                     nonlocal ay
                     ay = date.fromisoformat(sonuc["tarih"]).replace(day=1)
-                    yenile()
+                    yenile(yeni_kayit=sonuc)
 
                 self._ek_kayit_kaydet(dialog, yol, kayit, veri, hata, kaydedildi)
 
             self._ek_kayit_formu(self.root, f"Süt Kaydı{(' - ' + self._ek_tarih(tarih)) if kayit else ''}", alanlar, gonder)
 
         self.modern_buton(bar, "‹", lambda: ay_degistir(-1), small=True).pack(side="left")
-        ay_label.pack(side="left", padx=10)
+        ay_secici.pack(side="left", padx=10)
+        ay_secici.bind("<<ComboboxSelected>>", ay_secildi)
         self.modern_buton(bar, "›", lambda: ay_degistir(1), small=True).pack(side="left")
         for ad, komut, stil in [
             ("Süt Kaydı Ekle", form, "primary"), ("Düzenle", lambda: secili() and form(secili()), "default"),
@@ -521,5 +637,20 @@ class CiftlikEkEkranlari:
             ("Yenile", yenile, "default"),
         ]:
             self.modern_buton(bar, ad, komut, purpose=stil, small=True).pack(side="left", padx=(8, 0))
+        rapor_menu = tk.Menu(bar, tearoff=False)
+        rapor_menu.add_command(label="Süt Raporu (Excel)", command=lambda: sut_raporu_al("xlsx"))
+        rapor_menu.add_command(label="Süt Raporu (PDF)", command=lambda: sut_raporu_al("pdf"))
+        rapor_menu.add_separator()
+        rapor_menu.add_command(label="İşletme Raporu (Excel)", command=lambda: isletme_raporu_al("xlsx"))
+        rapor_menu.add_command(label="İşletme Raporu (PDF)", command=lambda: isletme_raporu_al("pdf"))
+
+        def rapor_menu_ac():
+            try:
+                rapor_menu.tk_popup(rapor_buton.winfo_rootx(), rapor_buton.winfo_rooty() + rapor_buton.winfo_height())
+            finally:
+                rapor_menu.grab_release()
+
+        rapor_buton = self.modern_buton(bar, "Rapor Al", rapor_menu_ac, purpose="success", small=True)
+        rapor_buton.pack(side="left", padx=(8, 0))
         self.notebook.bind("<<NotebookTabChanged>>",
-                           lambda _: self.notebook.select() == str(sayfa) and yenile(), add="+")
+                           lambda _: self.notebook.select() == str(sayfa) and yenile(ilk_acilis=True), add="+")

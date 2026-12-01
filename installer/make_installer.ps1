@@ -1,7 +1,21 @@
+param([string]$DistDir = "")
+
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root "dist"
+$distRoot = Join-Path $root "dist"
+$dist = if ($DistDir) { [IO.Path]::GetFullPath((Join-Path $root $DistDir)) } else { $distRoot }
+if ($dist -ne $distRoot -and !$dist.StartsWith($distRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Cikti klasoru dist altinda olmali: $dist"
+}
+$yol = $dist
+while ($yol -ne $root) {
+    $klasor = Get-Item -LiteralPath $yol -Force -ErrorAction SilentlyContinue
+    if ($klasor -and ($klasor.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Cikti yolu dizin baglantisi iceriyor: $yol"
+    }
+    $yol = Split-Path -Parent $yol
+}
 $packageDir = Join-Path $dist "installer_package"
 $zipPath = Join-Path $dist "ALP_Ziraat_Suru_Takip_Kurulum.zip"
 $exePath = Join-Path $dist "ALP_Ziraat_Suru_Takip_Setup.exe"
@@ -15,7 +29,20 @@ if (!(Test-Path $appIcon)) {
     throw "Kisayol ikonu bulunamadi: $appIcon"
 }
 
+$python = Get-Command python.exe -ErrorAction SilentlyContinue
+if (!$python) {
+    throw "Python bulunamadi; guncel Setup EXE uretilemez."
+}
+$resolvedRoot = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+$resolvedPackage = [IO.Path]::GetFullPath($packageDir)
+if (!$resolvedPackage.StartsWith($resolvedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Kurulum paket klasoru proje disinda: $resolvedPackage"
+}
+
 if (Test-Path $packageDir) {
+    if ((Get-Item -LiteralPath $packageDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Kurulum paket klasoru bir dizin baglantisi: $packageDir"
+    }
     Remove-Item -LiteralPath $packageDir -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
@@ -60,7 +87,7 @@ if ($python) {
     if ($LASTEXITCODE -eq 0 -and (Test-Path $exePath)) {
         $pyinstallerBuilt = $true
     } else {
-        Write-Warning "Kurulum EXE PyInstaller ile uretilemedi. ZIP paketi yine de hazir."
+        throw "Kurulum EXE PyInstaller ile uretilemedi; Setup dagitmayin. ZIP paketi hazir."
     }
 }
 

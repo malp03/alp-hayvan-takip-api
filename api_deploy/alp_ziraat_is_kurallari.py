@@ -126,3 +126,60 @@ def laktasyon_kayitlarini_birlestir(mevcut, istenen):
                            "laktasyon_bitis_tarihi": "Bilinmiyor",
                            "not": "Gecmis kayit, sure bilinmiyor"})
     return kayitlar
+
+
+def sut_isletmesi_ozeti(hayvanlar, ilk, sonraki, bugun):
+    satirlar = []
+    toplam = {"tohumlama": 0, "pozitif": 0, "negatif": 0, "bekleyen": 0}
+    sureler = {"sgs": [], "bos_gun": [], "servis_gunu": []}
+    for h in hayvanlar:
+        if h.get("cinsiyet") == "Erkek" or h.get("cins") in {"Dana", "Erkek Buzağı"}:
+            continue
+        aylik = []
+        for kayit in h.get("tohumlamalar") or []:
+            gun = tarih_oku(kayit.get("tarih"))
+            if gun is not None and ilk <= gun < sonraki and gun <= bugun:
+                aylik.append(kayit.get("gebe_mi"))
+        aktif = not any(h.get(k) for k in ("arsivli", "satildi", "olu", "kesildi"))
+        dogum = son_dogum_kaydi(h)
+        son_dogum = tarih_oku((dogum or {}).get("tarih"))
+        if son_dogum and son_dogum > bugun:
+            son_dogum = None
+        yetiskin = h.get("cins") in {"Düve", "Kuru İnek", "Sağmal İnek"} or son_dogum is not None
+        if not aylik and not (aktif and yetiskin):
+            continue
+        pozitif = sum(k is True for k in aylik)
+        negatif = sum(k is False for k in aylik)
+        adetler = {"tohumlama": len(aylik), "pozitif": pozitif, "negatif": negatif,
+                   "bekleyen": len(aylik) - pozitif - negatif}
+        for alan, sayi in adetler.items():
+            toplam[alan] += sayi
+        sgs = laktasyon_ozeti(h, bugun)["aktif_sagim_gun"] if aktif and son_dogum else None
+        bos_gun, servis = None, None
+        if aktif and son_dogum:
+            if not h.get("gebe_mi"):
+                bos_gun = (bugun - son_dogum).days
+            else:
+                gebelik = tarih_oku(h.get("gebelik_tarihi"))
+                if gebelik is not None and son_dogum <= gebelik <= bugun:
+                    servis = (gebelik - son_dogum).days
+        for alan, deger in (("sgs", sgs), ("bos_gun", bos_gun), ("servis_gunu", servis)):
+            if deger is not None:
+                sureler[alan].append(deger)
+        satirlar.append({
+            "id": h.get("id"),
+            "kupe": h.get("ciftlik_kupe_no") or h.get("resmi_kupe_no") or h.get("kupe_no") or h.get("id"),
+            "durum": "Pasif" if not aktif else ("Gebe" if h.get("gebe_mi") else h.get("cins") or "-"),
+            "son_dogum": son_dogum.isoformat() if son_dogum is not None else None,
+            "sgs": sgs, "bos_gun": bos_gun, "servis_gunu": servis, **adetler,
+        })
+    sonuclanan = toplam["pozitif"] + toplam["negatif"]
+    return {
+        **toplam,
+        "basari_yuzde": toplam["pozitif"] * 100 / sonuclanan if sonuclanan else None,
+        "sureler": {
+            alan: {"ortalama": sum(degerler) / len(degerler) if degerler else None, "hayvan_sayisi": len(degerler)}
+            for alan, degerler in sureler.items()
+        },
+        "hayvanlar": sorted(satirlar, key=lambda kayit: (str(kayit["kupe"]), str(kayit["id"]))),
+    }

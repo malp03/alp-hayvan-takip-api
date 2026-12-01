@@ -206,6 +206,7 @@ def oturum_401_yenileme_testi():
 
 def stale_update_kuyruk_testi():
     app, _ = app_hazirla()
+    app.api_kullanici = {"rol": "admin"}
     app.hayvanlar = {
         "A": {
             "id": "A",
@@ -233,6 +234,7 @@ def stale_update_kuyruk_testi():
     app.admin_mi = lambda: False
     app.bekleyen_senkron_kaydet = lambda: True
     app.json_dosyasi_kaydet = lambda *args, **kwargs: True
+    app.api_son_islemleri_yenile = lambda **kwargs: None
 
     def api_istek(method, path, payload=None, timeout=12, auth=True, oturum_yenile=True):
         if method == "PATCH":
@@ -241,17 +243,20 @@ def stale_update_kuyruk_testi():
                 status=409,
             )
         if method == "GET":
-            return {
+            kayit = {
                 "id": "A",
                 "resmi_kupe_no": "A",
                 "cins": "Kuru İnek",
                 "son_guncelleme": "15/06/2026 15:57:30",
             }
+            return [kayit] if path.startswith("/api/hayvanlar?") else kayit
         raise AssertionError(f"Beklenmeyen istek: {method} {path}")
 
     app.api_istek = api_istek
-    assert app.bekleyen_senkron_gonder(sessiz=True)
+    assert app.api_baglantiyi_yenile_sessiz()
     assert not app.bekleyen_senkron_var()
+    inceleme = next(iter(app.senkron_inceleme_kayitlari().values()))
+    assert inceleme["kayitlar"]["A"]["cins"] == "Sağmal İnek"
     assert app.hayvanlar["A"]["cins"] == "Kuru İnek"
     assert app._api_base_versions["A"] == "15/06/2026 15:57:30"
 
@@ -293,7 +298,7 @@ def doguma_bagli_pozitif_tohumlama_tespit_testi():
     )
 
 
-def geri_al_gecici_api_hatasi_kuyruga_alir_testi():
+def geri_al_gecici_api_hatasi_islemi_yarim_birakmaz_testi():
     app, _ = app_hazirla()
     app.hayvanlar = {
         "new": {
@@ -324,15 +329,15 @@ def geri_al_gecici_api_hatasi_kuyruga_alir_testi():
     appmod.messagebox.showwarning = lambda *args, **kwargs: None
 
     def api_istek(method, path, payload=None, timeout=12, auth=True, oturum_yenile=True):
-        assert method == "DELETE", f"Beklenmeyen istek: {method} {path}"
+        assert method == "POST" and path == "/api/geri-al", f"Beklenmeyen istek: {method} {path}"
         raise appmod.ApiHatasi("API 503: Render servisi uyaniyor.", status=503)
 
     app.api_istek = api_istek
     app.geri_al_kaydi_uygula(0)
-    assert "new" not in app.hayvanlar
-    assert "new" in app.bekleyen_senkron.get("deletes", {})
+    assert "new" in app.hayvanlar
+    assert not app.bekleyen_senkron_var()
     assert app.api_cevrimdisi is True
-    assert app.geri_al_yigini == []
+    assert len(app.geri_al_yigini) == 1
 
 
 def geri_al_tohumlama_yeni_surumle_gonderir_testi():
@@ -377,10 +382,11 @@ def geri_al_tohumlama_yeni_surumle_gonderir_testi():
     appmod.messagebox.showwarning = lambda *args, **kwargs: None
 
     def api_istek(method, path, payload=None, timeout=12, auth=True, oturum_yenile=True):
-        assert method == "PATCH", f"Beklenmeyen istek: {method} {path}"
-        assert payload["tohumlamalar"] == []
-        assert payload["son_guncelleme"] != "16/06/2026 09:50:00"
-        return {**payload, "id": "A"}
+        assert method == "POST" and path == "/api/geri-al", f"Beklenmeyen istek: {method} {path}"
+        operation = payload["guncellemeler"][0]
+        assert operation["veri"]["tohumlamalar"] == []
+        assert operation["beklenen_son_guncelleme"] == "16/06/2026 09:57:40"
+        return {"hayvanlar": [{**operation["veri"], "id": "A", "son_guncelleme": "16/06/2026 10:00:00"}], "silinen_idler": []}
 
     app.api_istek = api_istek
     app.geri_al_kaydi_uygula(0)
@@ -432,7 +438,7 @@ def geri_al_stale_update_kuyruga_almaz_testi():
     appmod.messagebox.showwarning = lambda *args, **kwargs: uyari.update(geldi=True)
 
     def api_istek(method, path, payload=None, timeout=12, auth=True, oturum_yenile=True):
-        if method == "PATCH":
+        if method == "POST" and path == "/api/geri-al":
             raise appmod.ApiHatasi(
                 "API 409: {'code': 'stale_update', 'message': 'Merkezdeki kayit daha yeni.'}",
                 status=409,
@@ -464,7 +470,7 @@ def main():
     stale_update_kuyruk_testi()
     coklu_kayit_stale_sonraki_kayitlari_durdurur_testi()
     doguma_bagli_pozitif_tohumlama_tespit_testi()
-    geri_al_gecici_api_hatasi_kuyruga_alir_testi()
+    geri_al_gecici_api_hatasi_islemi_yarim_birakmaz_testi()
     geri_al_tohumlama_yeni_surumle_gonderir_testi()
     geri_al_stale_update_kuyruga_almaz_testi()
     manuel_senkron_testi()

@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+from pathlib import Path
 from sqlalchemy import create_engine, text as sql_text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -48,11 +49,24 @@ def _normalize_database_url(url):
     return url
 
 
-# Kullanici veritabani baglanti adresini (URL) cevresel degiskenden alabilir.
-# Yoksa varsayilan olarak kullanici veri klasorundeki SQLite veritabani kullanilir.
-SQLALCHEMY_DATABASE_URL = _normalize_database_url(
-    os.getenv("DATABASE_URL") or _default_sqlite_url()
-)
+def _database_url():
+    # Render and isolated tests supply their own process-level configuration.
+    configured = os.getenv("DATABASE_URL")
+    if configured:
+        return configured
+    if not getattr(sys, "frozen", False) and os.getenv("ALP_SMOKE_TEST") != "1":
+        env_path = Path(__file__).resolve().with_name(".env")
+        if env_path.is_file():
+            from dotenv import dotenv_values
+
+            # Do not export secrets to os.environ or interpolate password characters.
+            configured = dotenv_values(env_path, interpolate=False).get("DATABASE_URL")
+            if configured:
+                return configured
+    return _default_sqlite_url()
+
+
+SQLALCHEMY_DATABASE_URL = _normalize_database_url(_database_url())
 
 # PostgreSQL (ornegin Supabase vb.) kullanildiginda pool ayarlari degisebilir.
 if SQLALCHEMY_DATABASE_URL.startswith("sqlite"):
@@ -127,6 +141,7 @@ def ensure_postgres_security():
         "asi_prosedurler",
         "uyarilar",
         "islem_gecmisi",
+        "hayvan_silme_kayitlari",
         "tohumlama_secenekleri",
         "hayvan_olaylari",
         "sut_kayitlari",

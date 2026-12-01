@@ -52,7 +52,7 @@ def expect_http_error(base_url, method, path, status_code, payload=None, token=N
         if f"returned {status_code}" in str(exc):
             return
         raise
-        raise AssertionError(f"{method} {path} should have returned {status_code}")
+    raise AssertionError(f"{method} {path} should have returned {status_code}")
 
 
 def multipart_request(base_url, path, files, fields=None, token=None, expected=None):
@@ -104,6 +104,96 @@ def wait_for_health(proc, base_url):
     raise RuntimeError(f"API health timeout: {last_error}")
 
 
+def check_farm_records(base_url, farm_id, farm_token, admin_token):
+    prefix = f"/api/ciftlikler/{farm_id}"
+    options = prefix + "/tohumlama-secenekleri"
+    milk = prefix + "/sut-kayitlari"
+    events = "/api/hayvanlar/linked-mother/olaylar"
+    vet = "Dr. \u015eule"
+    request(base_url, "POST", options, {"tur": "suni", "ad": "Test Tohumu"}, token=farm_token, expected=201)
+    request(base_url, "POST", options, {"tur": "veteriner", "ad": vet}, token=farm_token, expected=201)
+    request(base_url, "POST", options, {"tur": "suni", "ad": "  test   tohumu "}, token=admin_token, expected=201)
+    _, choices = request(base_url, "GET", options, token=admin_token, expected=200)
+    assert choices == {"suni": ["Test Tohumu"], "veteriner": [vet]}, choices
+    for endpoint in ("tohumlama-secenekleri", "sut-kayitlari"):
+        expect_http_error(base_url, "GET", f"/api/ciftlikler/another-farm/{endpoint}", 403, token=farm_token)
+
+    mother_path = "/api/hayvanlar/linked-mother"
+    request(base_url, "POST", mother_path + "/tohumlamalar",
+            {"tarih": "01/06/2026", "sekil": "Boğa"}, token=farm_token, expected=201)
+    _, mother = request(base_url, "GET", mother_path, token=farm_token)
+    edit_path = mother_path + "/tohumlamalar/linked-t?" + urllib.parse.urlencode({
+        "kayitli_secenekler": "true", "beklenen_son_guncelleme": mother["son_guncelleme"],
+    })
+    expect_http_error(base_url, "PATCH", edit_path, 409, {"veteriner": "Kayıtsız"}, token=farm_token)
+    _, changed = request(base_url, "PATCH", edit_path, {"suni_isim": "Test Tohumu", "veteriner": vet},
+                         token=farm_token, expected=200)
+    assert changed["veteriner"] == vet and changed["gebe_mi"] is True
+
+    rename = options + "?" + urllib.parse.urlencode({"eski_ad": vet})
+    expect_http_error(base_url, "PATCH", rename.replace(prefix, "/api/ciftlikler/another-farm"), 403,
+                      {"tur": "veteriner", "ad": "Başka"}, token=farm_token)
+    request(base_url, "POST", options, {"tur": "veteriner", "ad": "Dr. Duru"}, token=farm_token, expected=201)
+    expect_http_error(base_url, "PATCH", rename, 409, {"tur": "veteriner", "ad": "Dr. Duru"}, token=farm_token)
+    request(base_url, "PATCH", rename, {"tur": "veteriner", "ad": "Dr. Deniz"}, token=farm_token)
+    delete = options + "?" + urllib.parse.urlencode({"tur": "suni", "ad": "Test Tohumu"})
+    expect_http_error(base_url, "DELETE", delete.replace(prefix, "/api/ciftlikler/another-farm"), 403, token=farm_token)
+    request(base_url, "DELETE", delete, token=farm_token)
+    _, choices = request(base_url, "GET", options, token=admin_token)
+    assert choices == {"suni": [], "veteriner": ["Dr. Deniz", "Dr. Duru"]}, choices
+    _, reread = request(base_url, "GET", mother_path, token=admin_token, expected=200)
+    historical = next(k for k in reread["tohumlamalar"] if k["id"] == "linked-t")
+    assert historical["veteriner"] == vet and historical["suni_isim"] == "Test Tohumu"
+    for alan in ("gebe_mi", "gebelik_tarihi", "aktif_tohumlama_id", "dogumlar"):
+        assert reread.get(alan) == mother.get(alan), alan
+
+    body = {"tarih": "2026-05-05", "baslik": "Muayene", "aciklama": "Ilk not"}
+    _, event = request(base_url, "POST", events, body, token=farm_token, expected=201)
+    event_path = f"{events}/{event['id']}?surum={event['surum']}"
+    _, edited = request(base_url, "PATCH", event_path, {**body, "aciklama": "Yeni not"}, token=admin_token, expected=200)
+    expect_http_error(base_url, "DELETE", event_path, 409, token=farm_token)
+    _, listed = request(base_url, "GET", events, token=farm_token, expected=200)
+    assert listed == [edited] and edited["aciklama"] == "Yeni not"
+    _, after_event = request(base_url, "GET", "/api/hayvanlar/linked-mother", token=admin_token, expected=200)
+    assert after_event["son_guncelleme"] == reread["son_guncelleme"]
+    expect_http_error(base_url, "POST", "/api/geri-al", 409, {"silmeler": [{
+        "id": after_event["id"], "beklenen_son_guncelleme": after_event["son_guncelleme"],
+    }]}, token=farm_token)
+
+    expect_http_error(base_url, "POST", milk, 400, {"tarih": "2026-05-01", "litre": 200}, token=farm_token)
+    expect_http_error(base_url, "POST", milk, 400, {"tarih": "2026-05-01", "litre": 200, "sagmal_sayisi": 0}, token=farm_token)
+    expect_http_error(base_url, "POST", milk, 422, {"tarih": "2026-05-01", "litre": "-1", "sagmal_sayisi": 10}, token=farm_token)
+    _, first = request(base_url, "POST", milk, {"tarih": "2026-05-01", "litre": 200, "sagmal_sayisi": 10}, token=farm_token, expected=201)
+    expect_http_error(base_url, "POST", milk, 409, {"tarih": "2026-05-01", "litre": 220, "sagmal_sayisi": 10}, token=admin_token)
+    request(base_url, "POST", milk, {"tarih": "2026-05-02", "litre": 360, "sagmal_sayisi": 20}, token=farm_token, expected=201)
+    _, monthly = request(base_url, "GET", milk + "?ay=2026-05", token=admin_token, expected=200)
+    assert monthly["toplam_litre"] == 560 and abs(monthly["ortalama_verim"] - 560 / 30) < 1e-9
+    assert monthly["kayitlar"][0]["sapma_yuzde"] == -10 and monthly["kayitlar"][0]["uyari"] is True
+    assert monthly["kayitlar"][1]["sapma_yuzde"] is None
+    assert monthly["kayitlar"][1]["sagmal_sayisi"] == 10
+    assert monthly["kayitli_aylar"] == ["2026-05"]
+    assert [(row["tarih"], row["litre"]) for row in monthly["kayitlar"]] == [
+        ("2026-05-02", 360), ("2026-05-01", 200),
+    ]
+    _, empty_month = request(base_url, "GET", milk + "?ay=2099-03", token=farm_token, expected=200)
+    assert empty_month["ay"] == "2099-03" and not empty_month["kayitlar"]
+    _, fallback = request(base_url, "GET", milk + "?ay=2099-03&son_kayit_ayina_gec=true",
+                          token=farm_token, expected=200)
+    assert fallback["ay"] == "2026-05" and fallback["kayitlar"] == monthly["kayitlar"]
+    _, herd_report = request(base_url, "GET", milk + "/isletme-raporu?ay=2026-05", token=farm_token, expected=200)
+    assert herd_report["ay"] == "2026-05" and herd_report["ciftlik_ad"]
+    assert herd_report["tohumlama"] == sum(herd_report[k] for k in ("pozitif", "negatif", "bekleyen"))
+    assert any(row["id"] == "linked-mother" for row in herd_report["hayvanlar"])
+    expect_http_error(base_url, "GET", "/api/ciftlikler/another-farm/sut-kayitlari/isletme-raporu", 403, token=farm_token)
+    _, current = request(base_url, "GET", milk, token=farm_token, expected=200)
+    _, today = request(base_url, "POST", milk, {"tarih": current["bugun"], "litre": 0}, token=farm_token, expected=201)
+    assert current["guncel_sagmal_sayisi"] > 0 and today["sagmal_sayisi"] == current["guncel_sagmal_sayisi"]
+    _, backup = request(base_url, "GET", "/api/yedek", token=admin_token, expected=200)
+    assert any(k["id"] == first["id"] for k in backup["sut_kayitlari"])
+    assert any(k["id"] == event["id"] for k in backup["hayvan_olaylari"])
+    assert len([k for k in backup["tohumlama_secenekleri"] if k["ciftlik_id"] == farm_id]) == 2
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="alp_api_smoke_")
     db_path = Path(tmp) / "api_smoke.db"
@@ -114,6 +204,7 @@ def main():
     for key in ("ALP_API_URL", "DATABASE_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "ALP_PHOTO_BUCKET"):
         env.pop(key, None)
     env["APPDATA"] = tmp
+    env["ALP_SMOKE_TEST"] = "1"
     env["DATABASE_URL"] = "sqlite:///" + str(db_path).replace("\\", "/")
     env["ALP_AUTH_SECRET"] = "smoke-test-auth-secret-at-least-32-characters"
     env["ALP_BOOTSTRAP_ADMIN_USERNAME"] = "admin"
@@ -277,13 +368,17 @@ def main():
             "dogum_tarihi": "01/01/2024",
             "cins": "D\u00fcve",
             "irk": "Simental",
-            "foto_path": "smoke/api-smoke-h1/original.jpg",
+            "foto_path": f"{farm_id.upper().replace('-', '')}/APISMOKEH1/original.jpg",
             "son_guncelleme": "21/05/2026 01:10:00",
         }
         _, animal = request(base_url, "POST", "/api/hayvanlar", animal_payload, token=farm_token, expected=201)
         assert animal["foto_path"] == animal_payload["foto_path"]
         assert animal["irk"] == "Simental", animal
         initial_version = animal["son_guncelleme"]
+        expect_http_error(base_url, "PATCH", "/api/hayvanlar/api-smoke-h1", 403,
+                          {"foto_paths": ["OTHER-FARM/OTHER-ANIMAL/private.jpg"], "foto_path": None}, token=farm_token)
+        _, photo_protected = request(base_url, "GET", "/api/hayvanlar/api-smoke-h1", token=farm_token, expected=200)
+        assert photo_protected["foto_path"] == animal_payload["foto_path"]
         def png_bytes(color):
             buffer = BytesIO()
             Image.new("RGB", (12, 12), color).save(buffer, format="PNG")
@@ -498,8 +593,59 @@ def main():
         assert birth["yavrular"][0]["ciftlik_kupe_no"] == "CCALF001", birth
         assert birth["yavrular"][0]["hayvan_id"] == "offline_yavru_smoke_1", birth
 
+        # Exercise the general desktop PATCH, not only nested mobile endpoints.
+        linked_payload = {
+            "id": "linked-mother", "ciftlik_id": farm_id,
+            "ciftlik_kupe_no": "LINKED", "cins": "Sağmal İnek",
+            "dogum_tarihi": "01/01/2020",
+            "tohumlamalar": [{"id": "linked-t", "tarih": "01/07/2025", "gebe_mi": True,
+                              "sekil": "Suni", "suni_isim": "Ilk Tohum"}],
+            "dogumlar": [{"id": "linked-birth", "tarih": "01/05/2026"}],
+        }
+        _, linked = request(base_url, "POST", "/api/hayvanlar", linked_payload, token=farm_token, expected=201)
+        expect_http_error(base_url, "PATCH", "/api/hayvanlar/linked-mother", 409,
+                          {"tohumlamalar": []}, token=farm_token)
+        expect_http_error(base_url, "PATCH", "/api/hayvanlar/linked-mother", 409,
+                          {"tohumlamalar": [{"id": "linked-t", "tarih": "01/07/2025", "gebe_mi": False}]}, token=farm_token)
+        expect_http_error(base_url, "DELETE", "/api/hayvanlar/linked-mother/tohumlamalar/linked-t", 409, token=farm_token)
+        _, preserved = request(base_url, "GET", "/api/hayvanlar/linked-mother", token=farm_token, expected=200)
+        assert preserved["tohumlamalar"] == linked["tohumlamalar"]
+        assert preserved["son_guncelleme"] == linked["son_guncelleme"]
+        expect_http_error(base_url, "POST", "/api/geri-al", 409, {"guncellemeler": [{
+            "id": "linked-mother", "beklenen_son_guncelleme": preserved["son_guncelleme"],
+            "veri": {"tohumlamalar": []},
+        }]}, token=farm_token)
+
+        # An exact base version takes precedence over an older device clock.
+        _, clock_safe = request(base_url, "PATCH", "/api/hayvanlar/linked-mother?" + urllib.parse.urlencode(
+            {"beklenen_son_guncelleme": preserved["son_guncelleme"]}),
+            {"ad": "clock-safe", "son_guncelleme": "01/01/2020 00:00:00"}, token=farm_token, expected=200)
+        assert clock_safe["ad"] == "clock-safe"
+        expect_http_error(base_url, "PATCH", "/api/hayvanlar/linked-mother?" + urllib.parse.urlencode(
+            {"beklenen_son_guncelleme": preserved["son_guncelleme"]}), 409, {"ad": "stale"}, token=farm_token)
+
         _, calf = request(base_url, "GET", "/api/hayvanlar/offline_yavru_smoke_1", token=farm_token, expected=200)
         assert calf["resmi_kupe_no"] == "TRCALF001", calf
+
+        _, mother_before_undo = request(base_url, "GET", "/api/hayvanlar/api-smoke-h1", token=farm_token, expected=200)
+        mother_operation = {"id": "api-smoke-h1", "beklenen_son_guncelleme": mother_before_undo["son_guncelleme"],
+                            "veri": {"ad": "must-roll-back"}}
+        invalid_calf = {"id": calf["id"], "beklenen_son_guncelleme": calf["son_guncelleme"],
+                        "veri": {"dogum_tarihi": "99/99/2026"}}
+        expect_http_error(base_url, "POST", "/api/geri-al", 400,
+                          {"guncellemeler": [mother_operation, invalid_calf]}, token=farm_token)
+        _, rolled_back = request(base_url, "GET", "/api/hayvanlar/api-smoke-h1", token=farm_token, expected=200)
+        assert rolled_back["ad"] == mother_before_undo["ad"], rolled_back
+        assert rolled_back["son_guncelleme"] == mother_before_undo["son_guncelleme"]
+        undo_request = {
+            "guncellemeler": [{**mother_operation, "veri": patched_animal}],
+            "silmeler": [{"id": calf["id"], "beklenen_son_guncelleme": calf["son_guncelleme"]}],
+        }
+        _, undone = request(base_url, "POST", "/api/geri-al", undo_request, token=farm_token, expected=200)
+        assert undone["silinen_idler"] == [calf["id"]]
+        assert undone["hayvanlar"][0]["dogumlar"] == patched_animal["dogumlar"]
+        assert undone["hayvanlar"][0]["gebe_mi"] is True
+        expect_http_error(base_url, "GET", f"/api/hayvanlar/{calf['id']}", 404, token=farm_token)
 
         _, history = request(base_url, "GET", "/api/islem-gecmisi", token=farm_token, expected=200)
         assert any(item.get("hedef_id") == "api-smoke-h1" for item in history), history
@@ -512,6 +658,7 @@ def main():
         assert data_health["genel_durum"] in {"saglikli", "uyari", "kritik"}, data_health
         assert isinstance(data_health.get("kontroller"), list), data_health
 
+        check_farm_records(base_url, farm_id, farm_token, admin_token)
         request(base_url, "DELETE", f"/api/ciftlikler/{farm_id}", token=admin_token, expected=200)
         expect_http_error(
             base_url,
@@ -532,6 +679,8 @@ def main():
             expected=200,
         )
         assert remaining_animals == [], remaining_animals
+        _, backup_after_delete = request(base_url, "GET", "/api/yedek", token=admin_token, expected=200)
+        assert all(not backup_after_delete[key] for key in ("sut_kayitlari", "hayvan_olaylari", "tohumlama_secenekleri"))
         _, reset = request(base_url, "POST", "/api/admin/test-verilerini-sifirla", token=admin_token, expected=200)
         assert reset["status"] == "ok", reset
         _, final_users = request(base_url, "GET", "/api/kullanicilar", token=admin_token, expected=200)

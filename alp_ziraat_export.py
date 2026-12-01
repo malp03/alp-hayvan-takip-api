@@ -114,9 +114,13 @@ def export_rows_to_excel(file_path, title, columns, rows, subtitle=None, metadat
     thin = Side(style="thin", color=BORDER)
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-    for label, value in _metadata_items(metadata, rows):
+    metadata_rows = _metadata_items(metadata, rows)
+    for label, value in metadata_rows:
         row_idx = sheet.max_row + 1
         sheet.append([label, value])
+        for cell in sheet[row_idx][:2]:
+            if cell.data_type == "f":
+                cell.data_type = "s"
         sheet.cell(row=row_idx, column=1).font = Font(bold=True, color=BRAND_PANEL)
         sheet.cell(row=row_idx, column=1).fill = meta_fill
         sheet.cell(row=row_idx, column=1).alignment = Alignment(horizontal="left", vertical="center")
@@ -149,6 +153,8 @@ def export_rows_to_excel(file_path, title, columns, rows, subtitle=None, metadat
         fill = PatternFill("solid", fgColor="FFFFFF" if (row_idx - data_start) % 2 == 0 else SOFT_ROW)
         for col_idx in range(1, column_count + 1):
             cell = sheet.cell(row=row_idx, column=col_idx)
+            if cell.data_type == "f":
+                cell.data_type = "s"
             cell.fill = fill
             cell.border = border
             cell.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
@@ -156,6 +162,8 @@ def export_rows_to_excel(file_path, title, columns, rows, subtitle=None, metadat
     sample_rows = rows[:200]
     for column_index, column_title in enumerate(columns, 1):
         values = [column_title] + [row[column_index - 1] if len(row) >= column_index else "" for row in sample_rows]
+        if column_index == 1:
+            values.extend(label for label, _ in metadata_rows)
         sheet.column_dimensions[get_column_letter(column_index)].width = _estimate_excel_width(values, column_count)
 
     sheet.freeze_panes = f"A{data_start}"
