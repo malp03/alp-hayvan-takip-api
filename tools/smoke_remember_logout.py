@@ -17,6 +17,7 @@ def prepare_appdata(base_url, device_token, kullanici):
     for key in LIVE_ENV_KEYS:
         os.environ.pop(key, None)
     os.environ["APPDATA"] = tmp
+    os.environ["ALP_SMOKE_TEST"] = "1"
     os.environ["ALP_SKIP_UPDATE_CHECK"] = "1"
     cfg_dir = Path(tmp) / "ALP Ziraat" / "HayvanTakip"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -79,6 +80,8 @@ def main():
 
         app = appmod.HayvanTakipSistemi()
         try:
+            # Exercise the offline startup before allowing the background reconnect.
+            app.otomatik_baglanti_ilk_gecikme_ms = 60000
             wait_until(app, lambda: getattr(app, "_baslangic_hazirligi_tamam", False))
             assert app._baslatma_tamam is True
             assert login_prompt["count"] == 0, "remembered device login did not happen on startup"
@@ -94,6 +97,9 @@ def main():
             assert abs(center_x - screen_w / 2) <= max(80, screen_w * 0.08), "main window is not horizontally centered"
             assert abs(center_y - screen_h / 2) <= max(80, screen_h * 0.08), "main window is not vertically centered"
             assert (cfg_dir / "taninan_bilgisayar.json").exists()
+            stored = json.loads((cfg_dir / "taninan_bilgisayar.json").read_text(encoding="utf-8"))
+            assert "device_token" not in stored and stored.get("device_token_protected")
+            assert app.taninan_bilgisayar_yukle()["device_token"] == device["device_token"]
             app.oturumu_kapat_ve_login(onay_iste=False)
             assert login_prompt["count"] == 1, "logout should force manual login instead of remembered auto-login"
             assert not (cfg_dir / "taninan_bilgisayar.json").exists()

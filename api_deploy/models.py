@@ -23,6 +23,7 @@ class Hayvan(Base):
     dogum_tarihi = Column(String, nullable=True) 
     ek_notlar = Column(Text, nullable=True)
     veri_json = Column(Text, nullable=True)
+    olusturma_izi = Column(String(64), nullable=True)
     
     # Durumlar
     olu = Column(Boolean, default=False)
@@ -62,6 +63,7 @@ class Kullanici(Base):
     id = Column(String, primary_key=True, default=generate_uuid, index=True)
     kullanici_adi = Column(String, unique=True, index=True, nullable=False)
     sifre_hash = Column(Text, nullable=False)
+    oturum_surumu = Column(Integer, nullable=False, default=0, server_default="0")
     rol = Column(String, default="ciftlik", nullable=False)  # admin / ciftlik
     ciftlik_id = Column(String, ForeignKey("ciftlikler.id"), nullable=True)
     aktif = Column(Boolean, default=True)

@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: "10 2 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   backup:
     runs-on: ubuntu-latest
@@ -14,20 +17,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Download API backup
+      - name: Save backup in private storage
         env:
           ALP_API_URL: ${{ secrets.ALP_API_URL }}
           ALP_BACKUP_USERNAME: ${{ secrets.ALP_BACKUP_USERNAME }}
           ALP_BACKUP_PASSWORD: ${{ secrets.ALP_BACKUP_PASSWORD }}
-          ALP_BACKUP_WINDOWS_PROTOCOL_VERSION: ${{ vars.ALP_BACKUP_WINDOWS_PROTOCOL_VERSION || '2.3' }}
-          ALP_BACKUP_DIR: backups/server
+          ALP_BACKUP_WINDOWS_PROTOCOL_VERSION: ${{ vars.ALP_BACKUP_WINDOWS_PROTOCOL_VERSION || '2.4' }}
+          ALP_BACKUP_REMOTE_ONLY: "1"
           ALP_BACKUP_RETRIES: "5"
           ALP_BACKUP_LOGIN_TIMEOUT: "90"
           ALP_BACKUP_DOWNLOAD_TIMEOUT: "180"
         run: python tools/server_backup.py
-      - name: Upload backup artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: alp-api-backup
-          path: backups/server/*.json
-          retention-days: 30

@@ -83,6 +83,16 @@ def main():
         print("API token alinamadi.", file=sys.stderr)
         return 3
 
+    if os.environ.get("ALP_BACKUP_REMOTE_ONLY") == "1":
+        result = request_json_retry(
+            "POST", f"{api_url}/api/yedek/ozel", token=token,
+            timeout=download_timeout, attempts=attempts, label="Özel yedek",
+        )
+        if not isinstance(result, dict) or result.get("status") != "ok" or not result.get("bytes"):
+            raise RuntimeError("Özel yedek kaydedildiği doğrulanamadı.")
+        print("Günlük yedek özel depoya kaydedildi. GitHub'a yedek yüklenmedi.")
+        return 0
+
     backup = request_json_retry(
         "GET",
         f"{api_url}/api/yedek",

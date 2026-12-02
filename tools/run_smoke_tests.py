@@ -37,9 +37,11 @@ PYTHON_FILES = [
     "api_deploy/init_db.py",
     "alp_ziraat_export.py",
     "alp_ziraat_is_kurallari.py",
+    "alp_ziraat_windows_secrets.py",
     "api_deploy/alp_ziraat_is_kurallari.py",
     "tools/server_backup.py",
     "tools/smoke_api.py",
+    "tools/smoke_release_24.py",
     "tools/smoke_client_policy.py",
     "tools/smoke_database_config.py",
     "tools/smoke_sync_integrity.py",
@@ -104,6 +106,7 @@ def main():
     run_step("Breeding rule smoke", [sys.executable, str(ROOT / "tools" / "smoke_breeding_rules.py")])
     run_step("API HTTP smoke", [sys.executable, str(ROOT / "tools" / "smoke_api.py")])
     run_step("Client policy HTTP smoke", [sys.executable, str(ROOT / "tools" / "smoke_client_policy.py")])
+    run_step("Release v2.4 regressions", [sys.executable, str(ROOT / "tools" / "smoke_release_24.py")])
 
     print("\nAll smoke tests passed.", flush=True)
     return 0

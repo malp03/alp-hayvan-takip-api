@@ -35,6 +35,7 @@ import sys
 
 from alp_ziraat_export import export_rows_to_excel, export_rows_to_pdf
 from alp_ziraat_ciftlik_ekranlari import CiftlikEkEkranlari
+from alp_ziraat_windows_secrets import token_coz as windows_token_coz, token_koru as windows_token_koru
 from alp_ziraat_is_kurallari import (
     durum_hesapla as is_durum_hesapla,
     otomatik_cins_guncelle as is_otomatik_cins_guncelle,
@@ -58,7 +59,7 @@ class IstemciKisitlamasi(ApiHatasi):
 
 
 VARSAYILAN_API_URL = "https://alp-hayvan-takip-api.onrender.com"
-APP_VERSION = "2.3"
+APP_VERSION = "2.4"
 GITHUB_REPO = "malp03/alp-hayvan-takip-api"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_SETUP_ASSET = "ALP_Ziraat_Suru_Takip_Setup.exe"
@@ -2224,13 +2225,6 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             asset_adi = str(asset.get("name", "")).lower()
             if any(asset_adi == ad.lower() for ad in aranan_adlar):
                 return asset
-        for asset in assets:
-            ad = str(asset.get("name", "")).lower()
-            if ad.endswith(".exe") and "setup" in ad:
-                return asset
-        for asset in assets:
-            if str(asset.get("name", "")).lower().endswith(".exe"):
-                return asset
         return None
 
     def guncelleme_setup_indir(self, release):
@@ -2240,24 +2234,44 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 "Son GitHub release içinde kurulum dosyası bulunamadı.\n"
                 f"Release asset olarak {UPDATE_SETUP_ASSET} yüklenmeli."
             )
-        url = asset.get("browser_download_url")
-        if not url:
-            raise RuntimeError("Release asset indirme bağlantısı boş.")
+        url = str(asset.get("browser_download_url") or "")
+        asset_adi = str(asset.get("name") or "")
+        tag = str(release.get("tag_name") or "")
+        if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+){1,3}", tag) or url != (
+            f"https://github.com/{GITHUB_REPO}/releases/download/{tag}/{asset_adi}"
+        ):
+            raise RuntimeError("Güncellemenin indirme adresi doğrulanamadı.")
+        digest = str(asset.get("digest") or "")
+        size = asset.get("size")
+        if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest) or type(size) is not int or not 0 < size <= 256 * 1024 * 1024:
+            raise RuntimeError("Kurulum paketinin SHA-256 veya boyut bilgisi eksik.")
 
-        hedef_klasor = os.path.join(tempfile.gettempdir(), "ALP_Ziraat_Update")
-        os.makedirs(hedef_klasor, exist_ok=True)
-        asset_adi = os.path.basename(str(asset.get("name") or UPDATE_SETUP_ASSET))
-        if not asset_adi.lower().endswith(".exe"):
-            asset_adi = UPDATE_SETUP_ASSET
+        hedef_klasor = tempfile.mkdtemp(prefix="ALP_Ziraat_Update_")
         hedef = os.path.join(hedef_klasor, asset_adi)
         gecici = hedef + ".download"
-
-        req = urllib.request.Request(url, headers={"User-Agent": f"ALP-Ziraat-Suru-Takip/{APP_VERSION}"})
-        with urllib.request.urlopen(req, timeout=180) as response, open(gecici, "wb") as f:
-            shutil.copyfileobj(response, f)
-        if os.path.exists(hedef):
-            os.remove(hedef)
-        os.replace(gecici, hedef)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"ALP-Ziraat-Suru-Takip/{APP_VERSION}"})
+            checksum, count = hashlib.sha256(), 0
+            with urllib.request.urlopen(req, timeout=180) as response, open(gecici, "wb") as f:
+                son_adres = urllib.parse.urlsplit(response.geturl())
+                if son_adres.scheme != "https" or son_adres.hostname not in {
+                    "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                }:
+                    raise RuntimeError("Güncelleme yönlendirmesi güvenilir değil.")
+                while chunk := response.read(1024 * 1024):
+                    count += len(chunk)
+                    if count > size:
+                        raise RuntimeError("İndirilen Setup beklenen boyutu aştı.")
+                    checksum.update(chunk)
+                    f.write(chunk)
+            if count != size or not hmac.compare_digest("sha256:" + checksum.hexdigest(), digest.lower()):
+                raise RuntimeError("Setup bütünlüğü doğrulanamadı. Kurulum başlatılmadı.")
+            os.replace(gecici, hedef)
+        except Exception:
+            if os.path.exists(gecici):
+                os.remove(gecici)
+            os.rmdir(hedef_klasor)
+            raise
         return hedef
 
     def guncelleme_setup_calistir(self, setup_path):
@@ -2567,11 +2581,12 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             self.mesaj_kutusu_goster("warning", "Veri Hatası", f"{os.path.basename(dosya_yolu)} okunurken hata oluştu: {e}")
             return varsayilan
 
-    def json_dosyasi_kaydet(self, dosya_yolu, veri, etiket, hata_basligi):
+    def json_dosyasi_kaydet(self, dosya_yolu, veri, etiket, hata_basligi, *, yedekle=True):
         gecici_yol = f"{dosya_yolu}.tmp"
         try:
             os.makedirs(os.path.dirname(dosya_yolu), exist_ok=True)
-            self.yedek_olustur(dosya_yolu, etiket)
+            if yedekle:
+                self.yedek_olustur(dosya_yolu, etiket)
             with open(gecici_yol, 'w', encoding='utf-8') as f:
                 json.dump(veri, f, ensure_ascii=False, indent=4)
                 f.flush()
@@ -2653,23 +2668,53 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             {},
             "taninan_bilgisayar",
         )
-        return veri if isinstance(veri, dict) else {}
+        if not isinstance(veri, dict):
+            return {}
+        sifreli = veri.get("device_token_protected")
+        if sifreli:
+            try:
+                return {**veri, "device_token": windows_token_coz(sifreli)}
+            except (OSError, ValueError, TypeError):
+                return {}
+        if veri.get("device_token") and veri.get("api_url") == getattr(self, "api_url", ""):
+            if not self.taninan_bilgisayar_kaydet(veri["device_token"], veri.get("kullanici")):
+                return {}
+        return veri
 
     def taninan_bilgisayar_kaydet(self, device_token, kullanici):
         if not device_token:
             return False
+        try:
+            sifreli = windows_token_koru(device_token)
+        except (OSError, ValueError, TypeError):
+            return False
         veri = {
             "api_url": getattr(self, "api_url", ""),
-            "device_token": device_token,
+            "device_token_protected": sifreli,
             "kullanici": kullanici or {},
             "kayit_zamani": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
         }
-        return self.json_dosyasi_kaydet(
+        kaydedildi = self.json_dosyasi_kaydet(
             self.remembered_session_file,
             veri,
             "taninan_bilgisayar",
             "Tanınan Bilgisayar Kayıt Hatası",
+            yedekle=False,
         )
+        if kaydedildi:
+            self.taninan_bilgisayar_yedeklerini_temizle()
+        return kaydedildi
+
+    def taninan_bilgisayar_yedeklerini_temizle(self):
+        klasor = getattr(self, "backup_dir", None)
+        if not klasor or not os.path.isdir(klasor):
+            return
+        for ad in os.listdir(klasor):
+            if ad.startswith("taninan_bilgisayar_") and ad.endswith(".json"):
+                try:
+                    os.remove(os.path.join(klasor, ad))
+                except OSError:
+                    pass
 
     def taninan_bilgisayar_temizle(self):
         try:
@@ -2677,6 +2722,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 os.remove(self.remembered_session_file)
         except Exception as e:
             print(f"Tanınan bilgisayar temizlenemedi: {e}")
+        self.taninan_bilgisayar_yedeklerini_temizle()
 
     def taninan_bilgisayar_token_al(self):
         try:

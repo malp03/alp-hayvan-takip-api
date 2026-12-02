@@ -38,6 +38,11 @@ GitHub repo ayarlarinda su secrets degerlerini ekle:
 - `ALP_BACKUP_USERNAME`
 - `ALP_BACKUP_PASSWORD`
 
-Workflow calisinca yedek JSON dosyasini GitHub Actions artifact olarak saklar.
+Workflow `POST /api/yedek/ozel` ile sikistirilmis JSON'u Supabase Storage'daki
+ozel `alp-private-backups` deposuna yazar. Render'da `SUPABASE_URL` ve
+`SUPABASE_SERVICE_ROLE_KEY` gerekir; ayri depo adi icin `ALP_BACKUP_BUCKET`
+kullanilabilir. API hedefin ozel oldugunu dogrulamadan yedek yuklemez.
+Herkese acik GitHub reposuna yedek dosyasi veya artifact yuklenmez.
 
-Not: Artifact uzun sureli arsiv degildir. Kritik veri icin ayrica Supabase/PostgreSQL otomatik yedegini mutlaka acik tut.
+Gunluk JSON bir dis aktarimdir; fotograf dosyalarini ve parola bilgilerini
+icermez. Tam geri donus icin Postgres yedegi ve ayrica Storage dosya yedegi tut.

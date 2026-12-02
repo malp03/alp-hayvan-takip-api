@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import base64
+import gzip
 import hashlib
 import hmac
 import io
@@ -300,6 +301,7 @@ def token_uret(kullanici: models.Kullanici) -> str:
         "rol": kullanici.rol,
         "ciftlik_id": kullanici.ciftlik_id,
         "typ": "access",
+        "sv": int(kullanici.oturum_surumu or 0),
         "exp": int(time.time()) + TOKEN_TTL_SECONDS,
     }
     payload_b64 = b64_encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -314,6 +316,7 @@ def device_token_uret(kullanici: models.Kullanici) -> str:
         "rol": kullanici.rol,
         "ciftlik_id": kullanici.ciftlik_id,
         "typ": "device",
+        "sv": int(kullanici.oturum_surumu or 0),
         "exp": int(time.time()) + DEVICE_TOKEN_TTL_SECONDS,
     }
     payload_b64 = b64_encode(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -358,6 +361,17 @@ def kullanici_payload(kullanici: models.Kullanici) -> Dict[str, Any]:
     }
 
 
+def oturum_surumu_kontrol(payload: Dict[str, Any], kullanici: models.Kullanici) -> None:
+    if payload.get("sv", 0) != int(kullanici.oturum_surumu or 0):
+        raise HTTPException(status_code=401, detail="Oturum iptal edildi. Tekrar giriş yapın.")
+
+
+def kullanici_sifresini_degistir(kullanici: models.Kullanici, sifre: str) -> None:
+    sifre_gucu_kontrol(sifre)
+    kullanici.sifre_hash = sifre_hashle(sifre)
+    kullanici.oturum_surumu = int(kullanici.oturum_surumu or 0) + 1
+
+
 def get_current_user(
     authorization: Optional[str] = Header(default=None),
     db: Session = Depends(get_db),
@@ -370,6 +384,7 @@ def get_current_user(
     kullanici = db.query(models.Kullanici).filter(models.Kullanici.id == payload.get("sub")).first()
     if not kullanici or not kullanici.aktif:
         raise HTTPException(status_code=401, detail="Kullanıcı aktif değil veya bulunamadı.")
+    oturum_surumu_kontrol(payload, kullanici)
     return kullanici
 
 
@@ -1523,6 +1538,16 @@ def kupe_cakismasi_kontrol(
             raise HTTPException(status_code=400, detail=f"{kupe} küpe numarası bu çiftlikte zaten kayıtlı.")
 
 
+def hayvan_kimlik_yazma_kilidi(db: Session) -> None:
+    # Both tag columns share one namespace. Serialize checks and writes,
+    # including multi-animal transactions, across API workers.
+    connection = db.connection()
+    if connection.dialect.name == "postgresql":
+        connection.execute(sql_text("SELECT pg_advisory_xact_lock(414701, 1)"))
+    elif connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def kupe_eslesme_anahtari(deger: Any) -> str:
     return re.sub(r"\s+", "", metin(deger, upper=True))
 
@@ -1637,37 +1662,41 @@ def annenin_dogum_kaydina_yavru_ekle(
     if not anne_db:
         return False
 
+    anne_db = db.query(models.Hayvan).filter_by(id=anne_db.id).with_for_update().populate_existing().first()
+    if not anne_db:
+        return False
     anne_veri = db_hayvandan_payload(anne_db, include_photo_urls=False)
+    if anne_veri.get("cinsiyet") == "Erkek" or anne_veri.get("cins") in ERKEK_CINSLER:
+        raise HTTPException(400, "Anne küpesi dişi bir hayvana ait olmalıdır.")
+    dogum_tarihi = parse_tarih(cocuk_veri.get("dogum_tarihi"), "Yavru doğum tarihi", zorunlu=True)
+    anne_tarihi = parse_tarih_sessiz(anne_veri.get("dogum_tarihi"))
+    if anne_tarihi and dogum_tarihi <= anne_tarihi:
+        raise HTTPException(400, "Yavru doğum tarihi annenin doğum tarihinden sonra olmalıdır.")
     cocuk_anahtarlari = hayvan_kupe_anahtarlari(cocuk_veri) | {kupe_eslesme_anahtari(cocuk_db.id)}
-    for dogum in anne_veri.get("dogumlar") or []:
+    dogumlar = anne_veri.setdefault("dogumlar", [])
+    for dogum in dogumlar:
         for yavru in dogum.get("yavrular") or []:
-            yavru_anahtarlari = {
-                kupe_eslesme_anahtari(yavru.get("kupe")),
-                kupe_eslesme_anahtari(yavru.get("resmi_kupe_no")),
-                kupe_eslesme_anahtari(yavru.get("ciftlik_kupe_no")),
-            }
-            if cocuk_anahtarlari.intersection({anahtar for anahtar in yavru_anahtarlari if anahtar}):
+            referans = metin(yavru.get("hayvan_id"))
+            if (referans == cocuk_db.id if referans else cocuk_anahtarlari & yavru_kupe_anahtarlari(yavru)):
                 return False
 
-    dogum_tarihi = cocuk_veri.get("dogum_tarihi") or ""
-    if not parse_tarih_sessiz(dogum_tarihi):
-        dogum_tarihi = simdi_dt().strftime(TARIH_FORMATI)
-    dogum_kaydi = normalize_dogum(
-        {
-            "tarih": dogum_tarihi,
-            "yavrular": [
-                {
-                    "kupe": cocuk_veri.get("kupe_no") or cocuk_db.id,
-                    "resmi_kupe_no": cocuk_veri.get("resmi_kupe_no") or "",
-                    "ciftlik_kupe_no": cocuk_veri.get("ciftlik_kupe_no") or "",
-                    "cins": cocuk_veri.get("cins") or "Bilinmiyor",
-                }
-            ],
+    yavru = {
+        "id": cocuk_db.id, "hayvan_id": cocuk_db.id,
+        "kupe": cocuk_veri.get("kupe_no") or cocuk_db.id,
+        "resmi_kupe_no": cocuk_veri.get("resmi_kupe_no") or "",
+        "ciftlik_kupe_no": cocuk_veri.get("ciftlik_kupe_no") or "",
+        "cins": cocuk_veri.get("cins") or "Bilinmiyor",
+    }
+    ayni_gun = [d for d in dogumlar if parse_tarih_sessiz(d.get("tarih")) == dogum_tarihi]
+    if ayni_gun:
+        kayit = next((d for d in ayni_gun if not dogum_kaydi_otomatik_yavru_baglantisi_mi(d)), ayni_gun[0])
+        kayit.setdefault("yavrular", []).append(yavru)
+    else:
+        dogumlar.append(normalize_dogum({
+            "tarih": dogum_tarihi.strftime(TARIH_FORMATI),
+            "yavrular": [yavru],
             "not": "Yeni hayvan kaydindaki anne kupesi eslesmesiyle otomatik olusturuldu.",
-        },
-        yeni=True,
-    )
-    anne_veri.setdefault("dogumlar", []).append(dogum_kaydi)
+        }, yeni=True))
     anne_veri["son_guncelleme"] = sonraki_surum_zamani(anne_db.son_guncelleme)
     db_hayvana_yaz(db, anne_db, anne_veri)
     return True
@@ -2046,7 +2075,7 @@ def health(istek: Request, response: Response, db: Session = Depends(get_db)):
 @app.post("/api/auth/login", response_model=schemas.LoginResponse)
 def login(giris: schemas.LoginRequest, db: Session = Depends(get_db)):
     kullanici_adi = giris.kullanici_adi.strip().lower()
-    kullanici = db.query(models.Kullanici).filter(models.Kullanici.kullanici_adi == kullanici_adi).first()
+    kullanici = db.query(models.Kullanici).filter_by(kullanici_adi=kullanici_adi).with_for_update().first()
     if not kullanici or not kullanici.aktif or not sifre_dogrula(giris.sifre, kullanici.sifre_hash):
         raise HTTPException(status_code=401, detail="Kullanıcı adı veya şifre hatalı.")
     kullanici.son_giris = simdi()
@@ -2059,9 +2088,10 @@ def login(giris: schemas.LoginRequest, db: Session = Depends(get_db)):
         hedef_tipi="kullanici",
         hedef_id=kullanici.id,
     )
+    token = token_uret(kullanici)
     db.commit()
     db.refresh(kullanici)
-    return {"access_token": token_uret(kullanici), "kullanici": kullanici_payload(kullanici)}
+    return {"access_token": token, "kullanici": kullanici_payload(kullanici)}
 
 
 @app.get("/api/auth/me", response_model=schemas.KullaniciResponse)
@@ -2079,13 +2109,15 @@ def device_login(istek: schemas.DeviceLoginRequest, db: Session = Depends(get_db
     payload = token_coz(istek.device_token)
     if payload.get("typ") != "device":
         raise HTTPException(status_code=401, detail="Cihaz oturumu geçersiz.")
-    kullanici = db.query(models.Kullanici).filter(models.Kullanici.id == payload.get("sub")).first()
+    kullanici = db.query(models.Kullanici).filter_by(id=payload.get("sub")).with_for_update().first()
     if not kullanici or not kullanici.aktif:
         raise HTTPException(status_code=401, detail="Kullanıcı aktif değil veya bulunamadı.")
+    oturum_surumu_kontrol(payload, kullanici)
+    token = token_uret(kullanici)
     kullanici.son_giris = simdi()
     db.commit()
     db.refresh(kullanici)
-    return {"access_token": token_uret(kullanici), "kullanici": kullanici_payload(kullanici)}
+    return {"access_token": token, "kullanici": kullanici_payload(kullanici)}
 
 
 @app.post("/api/auth/change-password", response_model=schemas.IslemSonucResponse)
@@ -2094,10 +2126,10 @@ def change_password(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    kullanici = db.query(models.Kullanici).filter_by(id=kullanici.id).with_for_update().populate_existing().one()
     if not sifre_dogrula(istek.eski_sifre, kullanici.sifre_hash):
         raise HTTPException(status_code=400, detail="Eski sifre hatali.")
-    sifre_gucu_kontrol(istek.yeni_sifre)
-    kullanici.sifre_hash = sifre_hashle(istek.yeni_sifre)
+    kullanici_sifresini_degistir(kullanici, istek.yeni_sifre)
     audit_kaydi(
         db,
         kullanici,
@@ -2189,6 +2221,7 @@ def delete_ciftlik(
     db: Session = Depends(get_db),
     admin: models.Kullanici = Depends(require_admin),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     db_ciftlik = ciftlik_bul(db, ciftlik_id)
     silinen_ad = db_ciftlik.ad
     silinecek_fotograflar: List[str] = []
@@ -2306,7 +2339,7 @@ def update_kullanici(
     db: Session = Depends(get_db),
     admin: models.Kullanici = Depends(require_admin),
 ):
-    db_kullanici = db.query(models.Kullanici).filter(models.Kullanici.id == kullanici_id).first()
+    db_kullanici = db.query(models.Kullanici).filter_by(id=kullanici_id).with_for_update().populate_existing().first()
     if not db_kullanici:
         raise HTTPException(status_code=404, detail="Kullanıcı bulunamadı.")
     veri = model_verisi(kullanici, exclude_unset=True)
@@ -2361,8 +2394,9 @@ def update_kullanici(
 
     db_kullanici.kullanici_adi = yeni_kullanici_adi
     if "sifre" in veri and veri["sifre"]:
-        sifre_gucu_kontrol(veri["sifre"])
-        db_kullanici.sifre_hash = sifre_hashle(veri["sifre"])
+        kullanici_sifresini_degistir(db_kullanici, veri["sifre"])
+    elif db_kullanici.aktif and (not yeni_aktif or yeni_rol != db_kullanici.rol or yeni_ciftlik_id != db_kullanici.ciftlik_id):
+        db_kullanici.oturum_surumu = int(db_kullanici.oturum_surumu or 0) + 1
     db_kullanici.rol = yeni_rol
     db_kullanici.ciftlik_id = yeni_ciftlik_id
     db_kullanici.aktif = yeni_aktif
@@ -2387,11 +2421,10 @@ def reset_kullanici_sifresi(
     db: Session = Depends(get_db),
     admin: models.Kullanici = Depends(require_admin),
 ):
-    db_kullanici = db.query(models.Kullanici).filter(models.Kullanici.id == kullanici_id).first()
+    db_kullanici = db.query(models.Kullanici).filter_by(id=kullanici_id).with_for_update().populate_existing().first()
     if not db_kullanici:
         raise HTTPException(status_code=404, detail="Kullanici bulunamadi.")
-    sifre_gucu_kontrol(istek.yeni_sifre)
-    db_kullanici.sifre_hash = sifre_hashle(istek.yeni_sifre)
+    kullanici_sifresini_degistir(db_kullanici, istek.yeni_sifre)
     audit_kaydi(
         db,
         admin,
@@ -2509,6 +2542,7 @@ def create_hayvan(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     veri = normalize_hayvan(model_verisi(hayvan))
     hedef_ciftlik_id = kullanici_ciftlik_id(kullanici, veri.get("ciftlik_id"))
     if not hedef_ciftlik_id:
@@ -2516,12 +2550,20 @@ def create_hayvan(
     veri["ciftlik_id"] = hedef_ciftlik_id
     ciftlik_bul(db, veri["ciftlik_id"])
     foto_erisim_kontrol(veri, kullanici)
-    if db.query(models.Hayvan).filter(models.Hayvan.id == veri["id"]).first():
-        raise HTTPException(status_code=400, detail="Bu id ile kayıt zaten var.")
     silinmis_hayvan_kimligini_kontrol_et(db, veri["id"])
+    ham = model_verisi(hayvan, exclude_unset=True)
+    ham.pop("son_guncelleme", None)
+    olusturma_izi = hashlib.sha256(json.dumps(
+        [kullanici.id, hedef_ciftlik_id, ham], sort_keys=True, ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    mevcut = db.get(models.Hayvan, veri["id"])
+    if mevcut:
+        if mevcut.ciftlik_id == hedef_ciftlik_id and mevcut.olusturma_izi == olusturma_izi:
+            return db_hayvandan_payload(mevcut, include_photo_urls=False)
+        raise HTTPException(status_code=400, detail="Bu id ile kayıt zaten var.")
     alt_kayit_tarihlerini_kontrol(veri)
     kupe_cakismasi_kontrol(db, veri, ciftlik_id=veri["ciftlik_id"])
-    db_hayvan = models.Hayvan(id=veri["id"])
+    db_hayvan = models.Hayvan(id=veri["id"], olusturma_izi=olusturma_izi)
     db.add(db_hayvan)
     db_hayvana_yaz(db, db_hayvan, veri)
     anne_baglanti_eklendi = annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri)
@@ -2558,6 +2600,7 @@ def update_hayvan(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
     alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     mevcut = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
@@ -2608,7 +2651,8 @@ def update_hayvan(
         veri.get("dogumlar") or [],
     )
     kupe_cakismasi_kontrol(db, veri, haric_id=db_hayvan.id, ciftlik_id=veri.get("ciftlik_id"))
-    annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri)
+    if any(veri.get(k) != onceki_fotograflar.get(k) for k in ("anne_kupe", "dogum_tarihi", "ciftlik_id")):
+        annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri)
     audit_kaydi(
         db,
         kullanici,
@@ -2635,6 +2679,7 @@ def delete_hayvan(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
     alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     if kalici:
@@ -3060,6 +3105,7 @@ def create_dogum(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
     alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     anne = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
@@ -3175,6 +3221,7 @@ def update_dogum(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
     alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     veri = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
@@ -3233,6 +3280,7 @@ def geri_al(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     islemler = istek.guncellemeler + istek.silmeler
     idler = [metin(k.id) for k in islemler]
     if not idler or any(not kimlik for kimlik in idler) or len(set(idler)) != len(idler):
@@ -3322,6 +3370,7 @@ def dogum_senkron(
     db: Session = Depends(get_db),
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
+    hayvan_kimlik_yazma_kilidi(db)
     anne_db = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
     ham = model_verisi(istek, exclude_unset=True)
     islem_id = hashlib.sha256(json.dumps(
@@ -4285,11 +4334,7 @@ def delete_sut_kaydi(ciftlik_id: str, kayit_id: str, surum: str, db: Session = D
     return {"status": "ok"}
 
 
-@app.get("/api/yedek", response_model=schemas.YedekResponse)
-def get_yedek(
-    db: Session = Depends(get_db),
-    admin: models.Kullanici = Depends(require_admin),
-):
+def yedek_verisi(db: Session) -> dict:
     ciftlikler = [
         {
             "id": c.id,
@@ -4307,14 +4352,6 @@ def get_yedek(
                   for row in db.query(models.TohumlamaSecenegi)]
     olaylar = [olay_payload(row) for row in db.query(models.HayvanOlay)]
     sut = [sut_kaydi_payload(row) for row in db.query(models.SutKaydi)]
-    audit_kaydi(
-        db,
-        admin,
-        "yedek_al",
-        "Online yedek indirildi.",
-        hedef_tipi="yedek",
-    )
-    db.commit()
     return {
         "olusturma_zamani": simdi(),
         "ciftlikler": ciftlikler,
@@ -4325,6 +4362,57 @@ def get_yedek(
         "hayvan_olaylari": olaylar,
         "sut_kayitlari": sut,
     }
+
+
+@app.get("/api/yedek", response_model=schemas.YedekResponse)
+def get_yedek(db: Session = Depends(get_db), admin: models.Kullanici = Depends(require_admin)):
+    veri = yedek_verisi(db)
+    audit_kaydi(db, admin, "yedek_al", "Online yedek indirildi.", hedef_tipi="yedek")
+    db.commit()
+    return veri
+
+
+def ozel_yedek_yukle(bucket, anahtar, icerik):
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY or urllib.parse.urlsplit(SUPABASE_URL).scheme != "https":
+        raise HTTPException(503, "Özel yedek deposu yapılandırılmamış.")
+    if not re.fullmatch(r"[a-z0-9-]{3,60}", bucket) or bucket == ALP_PHOTO_BUCKET:
+        raise HTTPException(503, "Yedek için ayrı bir özel depo gereklidir.")
+    base = f"{SUPABASE_URL}/storage/v1"
+    headers = {"Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}", "apikey": SUPABASE_SERVICE_ROLE_KEY}
+
+    def depo_istegi(method, path, data=None, extra=None):
+        req = urllib.request.Request(base + path, method=method, data=data, headers={**headers, **(extra or {})})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            return response.read()
+
+    try:
+        try:
+            metadata = depo_istegi("GET", f"/bucket/{bucket}")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise
+            payload = json.dumps({"id": bucket, "name": bucket, "public": False}).encode("utf-8")
+            depo_istegi("POST", "/bucket", payload, {"Content-Type": "application/json"})
+            metadata = depo_istegi("GET", f"/bucket/{bucket}")
+        if json.loads(metadata).get("public") is not False:
+            raise HTTPException(503, "Herkese açık depoya yedek yazılmaz.")
+        depo_istegi("POST", f"/object/{bucket}/{anahtar}", icerik,
+                    {"Content-Type": "application/gzip", "x-upsert": "true"})
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(502, "Özel yedek deposuna kayıt yapılamadı.") from exc
+
+
+@app.post("/api/yedek/ozel")
+def ozel_yedek_al(db: Session = Depends(get_db), admin: models.Kullanici = Depends(require_admin)):
+    bucket = os.getenv("ALP_BACKUP_BUCKET", "alp-private-backups").strip()
+    anahtar = f"daily/{bugun_tarih():%Y-%m-%d}.json.gz"
+    veri = yedek_verisi(db)
+    veri["hayvan_silme_kayitlari"] = [r.hayvan_id for r in db.query(models.HayvanSilmeKaydi)]
+    icerik = gzip.compress(json.dumps(veri, ensure_ascii=False, default=str).encode("utf-8"))
+    ozel_yedek_yukle(bucket, anahtar, icerik)
+    audit_kaydi(db, admin, "yedek_al", "Günlük yedek özel depoya yazıldı.", hedef_tipi="yedek")
+    db.commit()
+    return {"status": "ok", "bytes": len(icerik), "sha256": hashlib.sha256(icerik).hexdigest()}
 
 
 if __name__ == "__main__":

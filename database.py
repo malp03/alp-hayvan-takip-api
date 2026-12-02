@@ -114,6 +114,11 @@ def ensure_sqlite_schema():
                 connection.exec_driver_sql("ALTER TABLE hayvanlar ADD COLUMN veri_json TEXT")
             if "ciftlik_id" not in columns:
                 connection.exec_driver_sql("ALTER TABLE hayvanlar ADD COLUMN ciftlik_id VARCHAR")
+            if "olusturma_izi" not in columns:
+                connection.exec_driver_sql("ALTER TABLE hayvanlar ADD COLUMN olusturma_izi VARCHAR(64)")
+
+        if table_exists("kullanicilar") and "oturum_surumu" not in columns_for("kullanicilar"):
+            connection.exec_driver_sql("ALTER TABLE kullanicilar ADD COLUMN oturum_surumu INTEGER NOT NULL DEFAULT 0")
 
         if table_exists("islem_gecmisi"):
             columns = columns_for("islem_gecmisi")
@@ -172,6 +177,8 @@ def ensure_postgres_schema_updates():
     if SQLALCHEMY_DATABASE_URL.startswith("sqlite"):
         return
     with engine.begin() as connection:
+        connection.exec_driver_sql("ALTER TABLE public.kullanicilar ADD COLUMN IF NOT EXISTS oturum_surumu INTEGER NOT NULL DEFAULT 0")
+        connection.exec_driver_sql("ALTER TABLE public.hayvanlar ADD COLUMN IF NOT EXISTS olusturma_izi VARCHAR(64)")
         connection.exec_driver_sql("ALTER TABLE IF EXISTS public.hayvanlar ADD COLUMN IF NOT EXISTS ciftlik_id VARCHAR")
         connection.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_hayvanlar_ciftlik_id ON public.hayvanlar (ciftlik_id)")
         connection.exec_driver_sql("DROP INDEX IF EXISTS public.ix_hayvanlar_resmi_kupe_no")

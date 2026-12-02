@@ -3,7 +3,9 @@ name: Render Keepalive
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "3,13,23,33,43,53 * * * *"
+
+permissions: {}
 
 jobs:
   ping:
