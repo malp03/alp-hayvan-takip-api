@@ -273,6 +273,7 @@ class HayvanUpdate(AlpModel):
 
 
 class HayvanResponse(HayvanBase):
+    olusturma_son_guncelleme: Optional[str] = None
     id: str
     tohumlamalar: List[TohumlamaResponse] = Field(default_factory=list)
     dogumlar: List[DogumResponse] = Field(default_factory=list)

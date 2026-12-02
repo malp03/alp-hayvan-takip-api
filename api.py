@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import base64
+import copy
 import gzip
 import hashlib
 import hmac
@@ -1420,6 +1421,24 @@ def db_hayvandan_payload(h: models.Hayvan, *, include_photo_urls: bool = True) -
 def db_hayvana_yaz(db: Session, db_hayvan: models.Hayvan, veri: Dict[str, Any]) -> models.Hayvan:
     veri = normalize_hayvan(veri, hayvan_id=db_hayvan.id)
     veri = normalize_hayvan(fotograflari_storagea_tasi(veri), hayvan_id=db_hayvan.id)
+    try:
+        eski_veri = json.loads(db_hayvan.veri_json or "{}")
+    except (TypeError, ValueError):
+        eski_veri = {}
+    if isinstance(eski_veri, dict):
+        if eski_veri.get("_olusturma_surumu"):
+            veri["_olusturma_surumu"] = eski_veri["_olusturma_surumu"]
+        eski_asilar = {a.get("id"): a for a in eski_veri.get("asi_prosedurler") or [] if isinstance(a, dict)}
+        for asi in veri["asi_prosedurler"]:
+            onceki = eski_asilar.get(asi.get("id"), {})
+            for alan in ("_olusturma_izi", "_olusturma_surumu"):
+                if onceki.get(alan):
+                    asi[alan] = onceki[alan]
+        eski_dogumlar = {d.get("id"): d for d in eski_veri.get("dogumlar") or [] if isinstance(d, dict)}
+        for dogum in veri["dogumlar"]:
+            onceki = eski_dogumlar.get(dogum.get("id"), {})
+            if dogum.get("tarih") == onceki.get("tarih") and onceki.get("_otomatik_onceki_durum"):
+                dogum.setdefault("_otomatik_onceki_durum", onceki["_otomatik_onceki_durum"])
     yas_gun = int(veri.get("yas_gun") or 0)
     kesim_bilgisi = veri.get("kesim_bilgisi") or {}
 
@@ -1583,6 +1602,11 @@ def dogum_kaydi_otomatik_yavru_baglantisi_mi(dogum: Dict[str, Any]) -> bool:
     return "anne" in not_metni and "otomatik" in not_metni
 
 
+def yavru_baglantisi_eslesir(yavru, cocuk_id, anahtarlar):
+    referans = metin(yavru.get("hayvan_id"))
+    return referans == cocuk_id if referans else bool(anahtarlar & yavru_kupe_anahtarlari(yavru))
+
+
 def silinen_hayvan_dogum_referanslarini_temizle(
     db: Session,
     silinen_id: str,
@@ -1644,41 +1668,28 @@ def annenin_dogum_kaydina_yavru_ekle(
     db: Session,
     cocuk_db: models.Hayvan,
     cocuk_veri: Dict[str, Any],
+    onceki: Optional[Dict[str, Any]] = None,
 ) -> bool:
     anne_kupe = kupe_eslesme_anahtari(cocuk_veri.get("anne_kupe"))
     ciftlik_id = cocuk_veri.get("ciftlik_id")
-    if not anne_kupe or not ciftlik_id:
+    if (not anne_kupe or not ciftlik_id) and not (onceki or {}).get("anne_kupe"):
         return False
 
-    olasi_anneler = db.query(models.Hayvan).filter(models.Hayvan.ciftlik_id == ciftlik_id).all()
-    anne_db = None
+    ciftlikler = {i for i in (ciftlik_id, (onceki or {}).get("ciftlik_id")) if i}
+    olasi_anneler = db.query(models.Hayvan).filter(
+        models.Hayvan.ciftlik_id.in_(ciftlikler), models.Hayvan.id != cocuk_db.id
+    ).order_by(models.Hayvan.id).all()
+    anahtarlar = hayvan_kupe_anahtarlari(onceki or cocuk_veri) | {kupe_eslesme_anahtari(cocuk_db.id)}
+    anne_id, etkilenenler = None, []
     for aday in olasi_anneler:
-        if aday.id == cocuk_db.id:
-            continue
         aday_veri = db_hayvandan_payload(aday, include_photo_urls=False)
-        if anne_kupe in hayvan_kupe_anahtarlari(aday_veri):
-            anne_db = aday
-            break
-    if not anne_db:
-        return False
-
-    anne_db = db.query(models.Hayvan).filter_by(id=anne_db.id).with_for_update().populate_existing().first()
-    if not anne_db:
-        return False
-    anne_veri = db_hayvandan_payload(anne_db, include_photo_urls=False)
-    if anne_veri.get("cinsiyet") == "Erkek" or anne_veri.get("cins") in ERKEK_CINSLER:
-        raise HTTPException(400, "Anne küpesi dişi bir hayvana ait olmalıdır.")
-    dogum_tarihi = parse_tarih(cocuk_veri.get("dogum_tarihi"), "Yavru doğum tarihi", zorunlu=True)
-    anne_tarihi = parse_tarih_sessiz(anne_veri.get("dogum_tarihi"))
-    if anne_tarihi and dogum_tarihi <= anne_tarihi:
-        raise HTTPException(400, "Yavru doğum tarihi annenin doğum tarihinden sonra olmalıdır.")
-    cocuk_anahtarlari = hayvan_kupe_anahtarlari(cocuk_veri) | {kupe_eslesme_anahtari(cocuk_db.id)}
-    dogumlar = anne_veri.setdefault("dogumlar", [])
-    for dogum in dogumlar:
-        for yavru in dogum.get("yavrular") or []:
-            referans = metin(yavru.get("hayvan_id"))
-            if (referans == cocuk_db.id if referans else cocuk_anahtarlari & yavru_kupe_anahtarlari(yavru)):
-                return False
+        if not anne_id and aday.ciftlik_id == ciftlik_id and anne_kupe in hayvan_kupe_anahtarlari(aday_veri):
+            anne_id = aday.id
+        if (aday.id == anne_id or (onceki and any(
+            yavru_baglantisi_eslesir(y, cocuk_db.id, anahtarlar)
+            for d in aday_veri.get("dogumlar") or [] for y in d.get("yavrular") or []
+        ))):
+            etkilenenler.append(aday.id)
 
     yavru = {
         "id": cocuk_db.id, "hayvan_id": cocuk_db.id,
@@ -1687,19 +1698,73 @@ def annenin_dogum_kaydina_yavru_ekle(
         "ciftlik_kupe_no": cocuk_veri.get("ciftlik_kupe_no") or "",
         "cins": cocuk_veri.get("cins") or "Bilinmiyor",
     }
-    ayni_gun = [d for d in dogumlar if parse_tarih_sessiz(d.get("tarih")) == dogum_tarihi]
-    if ayni_gun:
-        kayit = next((d for d in ayni_gun if not dogum_kaydi_otomatik_yavru_baglantisi_mi(d)), ayni_gun[0])
-        kayit.setdefault("yavrular", []).append(yavru)
-    else:
-        dogumlar.append(normalize_dogum({
-            "tarih": dogum_tarihi.strftime(TARIH_FORMATI),
-            "yavrular": [yavru],
-            "not": "Yeni hayvan kaydindaki anne kupesi eslesmesiyle otomatik olusturuldu.",
-        }, yeni=True))
-    anne_veri["son_guncelleme"] = sonraki_surum_zamani(anne_db.son_guncelleme)
-    db_hayvana_yaz(db, anne_db, anne_veri)
-    return True
+    baglandi = False
+    for kimlik in etkilenenler:
+        anne_db = db.query(models.Hayvan).filter_by(id=kimlik).with_for_update().populate_existing().one()
+        anne_veri = db_hayvandan_payload(anne_db, include_photo_urls=False)
+        dogumlar = anne_veri.get("dogumlar") or []
+        onceki_dogumlar = copy.deepcopy(dogumlar)
+        hedef = None
+        durum_geri_al = None
+        dogum_durumu_degisti = False
+        if kimlik == anne_id:
+            if anne_veri.get("cinsiyet") == "Erkek" or anne_veri.get("cins") in ERKEK_CINSLER:
+                raise HTTPException(400, "Anne küpesi dişi bir hayvana ait olmalıdır.")
+            tarih = parse_tarih(cocuk_veri.get("dogum_tarihi"), "Yavru doğum tarihi", zorunlu=True)
+            if tarih is None:
+                raise HTTPException(400, "Anne bağlantısı için yavrunun doğum tarihi gereklidir.")
+            anne_dogum_tarihini_kontrol(anne_veri, tarih)
+            ayni_gun = [d for d in dogumlar if parse_tarih_sessiz(d.get("tarih")) == tarih]
+            hedef = next((d for d in ayni_gun if not dogum_kaydi_otomatik_yavru_baglantisi_mi(d)),
+                         ayni_gun[0] if ayni_gun else None)
+            if hedef is None and onceki:
+                hedef = next((d for d in dogumlar if len(d.get("yavrular") or []) == 1
+                              and yavru_baglantisi_eslesir(d["yavrular"][0], cocuk_db.id, anahtarlar)), None)
+                if hedef is not None:
+                    durum_geri_al = hedef.pop("_otomatik_onceki_durum", None)
+                    hedef["tarih"] = tarih.strftime(TARIH_FORMATI)
+            yeni_dogum = hedef is None
+            if yeni_dogum:
+                hedef = normalize_dogum({
+                    "tarih": tarih.strftime(TARIH_FORMATI),
+                    "not": "Yeni hayvan kaydindaki anne kupesi eslesmesiyle otomatik olusturuldu.",
+                }, yeni=True)
+                dogumlar.append(hedef)
+            gebelik = parse_tarih_sessiz(anne_veri.get("gebelik_tarihi"))
+            if (yeni_dogum and hayvan_aktif_mi(anne_veri) and tarih.date() == bugun_tarih()
+                    and (not gebelik or tarih >= gebelik)):
+                hedef["_otomatik_onceki_durum"] = {
+                    alan: anne_veri.get(alan) for alan in
+                    ("gebe_mi", "gebelik_tarihi", "aktif_tohumlama_id", "cins", "durum", "durum_notu")
+                }
+                dogum_sonrasi_durum(anne_veri)
+                dogum_durumu_degisti = True
+            baglandi = True
+
+        kalan = []
+        for dogum in dogumlar:
+            yavrular = dogum.get("yavrular") or []
+            digerleri = [y for y in yavrular if not yavru_baglantisi_eslesir(y, cocuk_db.id, anahtarlar)]
+            if dogum is hedef:
+                dogum["yavrular"] = digerleri + [yavru]
+            elif len(digerleri) != len(yavrular):
+                if not digerleri and dogum_kaydi_otomatik_yavru_baglantisi_mi(dogum):
+                    durum_geri_al = durum_geri_al or dogum.get("_otomatik_onceki_durum")
+                    continue
+                dogum["yavrular"] = digerleri
+            kalan.append(dogum)
+        if kalan != onceki_dogumlar:
+            # Do not undo a later manual status change or another current birth.
+            if (durum_geri_al and not dogum_durumu_degisti and hayvan_aktif_mi(anne_veri)
+                    and not anne_veri.get("gebe_mi") and anne_veri.get("cins") == "Sağmal İnek"
+                    and anne_veri.get("durum") == "Sağmal İnek"
+                    and not any(parse_tarih_sessiz(d.get("tarih")) == datetime.combine(bugun_tarih(), datetime.min.time())
+                                for d in kalan)):
+                anne_veri.update(durum_geri_al)
+            anne_veri["dogumlar"] = kalan
+            anne_veri["son_guncelleme"] = sonraki_surum_zamani(anne_db.son_guncelleme)
+            db_hayvana_yaz(db, anne_db, anne_veri)
+    return baglandi
 
 
 def auth_baslangic_verisini_hazirla():
@@ -1842,8 +1907,19 @@ def eski_tohumlama_pozitif_olamaz(veri: Dict[str, Any], kayit: Dict[str, Any]) -
         )
 
 
-def alt_kayit_tarihlerini_kontrol(veri: Dict[str, Any]) -> None:
-    hayvan_dogum = parse_tarih(veri.get("dogum_tarihi"), "Hayvan doğum tarihi")
+def anne_dogum_tarihini_kontrol(anne, tarih):
+    anne_dogum = parse_tarih_sessiz(anne.get("dogum_tarihi"))
+    if anne_dogum and tarih and tarih <= anne_dogum:
+        raise HTTPException(400, "Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.")
+
+
+def dogum_sonrasi_durum(anne):
+    anne.update(gebe_mi=False, gebelik_tarihi=None, aktif_tohumlama_id=None,
+                cins="Sağmal İnek", durum="Sağmal İnek", durum_notu="Sağmal İnek")
+
+
+def alt_kayit_tarihlerini_kontrol(veri: Dict[str, Any], onceki=None) -> None:
+    onceki_tarihler = {d.get("id"): d.get("tarih") for d in (onceki or {}).get("dogumlar") or []}
     for tohumlama in veri.get("tohumlamalar") or []:
         tohumlama_tarih_kurallarini_kontrol(veri, tohumlama)
     erkek_hayvan = veri.get("cins") in ERKEK_CINSLER or veri.get("cinsiyet") == "Erkek"
@@ -1851,8 +1927,9 @@ def alt_kayit_tarihlerini_kontrol(veri: Dict[str, Any]) -> None:
         raise HTTPException(status_code=400, detail="Erkek hayvana doğum kaydı eklenemez.")
     for dogum in veri.get("dogumlar") or []:
         tarih = parse_tarih(dogum.get("tarih"), "Doğum tarihi", zorunlu=True)
-        if tarih and hayvan_dogum and tarih < hayvan_dogum:
-            raise HTTPException(status_code=400, detail="Doğum tarihi annenin doğum tarihinden önce olamaz.")
+        if (onceki_tarihler.get(dogum.get("id")) != dogum.get("tarih")
+                or (onceki or {}).get("dogum_tarihi") != veri.get("dogum_tarihi")):
+            anne_dogum_tarihini_kontrol(veri, tarih)
         bitis = parse_tarih(dogum.get("laktasyon_bitis_tarihi"), "Laktasyon bitiş tarihi")
         if tarih and bitis and bitis < tarih:
             raise HTTPException(status_code=400, detail="Laktasyon bitiş tarihi doğum tarihinden önce olamaz.")
@@ -2559,11 +2636,13 @@ def create_hayvan(
     mevcut = db.get(models.Hayvan, veri["id"])
     if mevcut:
         if mevcut.ciftlik_id == hedef_ciftlik_id and mevcut.olusturma_izi == olusturma_izi:
-            return db_hayvandan_payload(mevcut, include_photo_urls=False)
+            sonuc = db_hayvandan_payload(mevcut, include_photo_urls=False)
+            return {**sonuc, "olusturma_son_guncelleme": sonuc.get("_olusturma_surumu")}
         raise HTTPException(status_code=400, detail="Bu id ile kayıt zaten var.")
     alt_kayit_tarihlerini_kontrol(veri)
     kupe_cakismasi_kontrol(db, veri, ciftlik_id=veri["ciftlik_id"])
     db_hayvan = models.Hayvan(id=veri["id"], olusturma_izi=olusturma_izi)
+    veri["_olusturma_surumu"] = veri["son_guncelleme"]
     db.add(db_hayvan)
     db_hayvana_yaz(db, db_hayvan, veri)
     anne_baglanti_eklendi = annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri)
@@ -2588,7 +2667,8 @@ def create_hayvan(
         )
     db.commit()
     db.refresh(db_hayvan)
-    return db_hayvandan_payload(db_hayvan, include_photo_urls=False)
+    return {**db_hayvandan_payload(db_hayvan, include_photo_urls=False),
+            "olusturma_son_guncelleme": veri["_olusturma_surumu"]}
 
 
 @app.put("/api/hayvanlar/{hayvan_ref}", response_model=schemas.HayvanResponse)
@@ -2643,7 +2723,7 @@ def update_hayvan(
         ciftlik_bul(db, mevcut["ciftlik_id"])
     veri = normalize_hayvan(mevcut, hayvan_id=db_hayvan.id)
     foto_erisim_kontrol(veri, kullanici, mevcut=onceki_fotograflar)
-    alt_kayit_tarihlerini_kontrol(veri)
+    alt_kayit_tarihlerini_kontrol(veri, onceki_fotograflar)
     dogum_tarihi_degisimlerini_yavrulara_yansit(
         db,
         db_hayvan,
@@ -2651,8 +2731,10 @@ def update_hayvan(
         veri.get("dogumlar") or [],
     )
     kupe_cakismasi_kontrol(db, veri, haric_id=db_hayvan.id, ciftlik_id=veri.get("ciftlik_id"))
-    if any(veri.get(k) != onceki_fotograflar.get(k) for k in ("anne_kupe", "dogum_tarihi", "ciftlik_id")):
-        annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri)
+    if any(veri.get(k) != onceki_fotograflar.get(k) for k in (
+        "anne_kupe", "dogum_tarihi", "ciftlik_id", "resmi_kupe_no", "ciftlik_kupe_no", "kupe_no",
+    )):
+        annenin_dogum_kaydina_yavru_ekle(db, db_hayvan, veri, onceki_fotograflar)
     audit_kaydi(
         db,
         kullanici,
@@ -3027,15 +3109,24 @@ def create_asi(
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
-    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     veri = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
     yeni = normalize_asi(model_verisi(asi), yeni=True)
+    iz = hashlib.sha256(json.dumps([kullanici.id, yeni], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    for mevcut in veri.get("asi_prosedurler") or []:
+        if mevcut.get("id") != yeni["id"]:
+            continue
+        if mevcut.get("_olusturma_izi") == iz and mevcut.get("_olusturma_surumu"):
+            return {**mevcut, "hayvan_id": db_hayvan.id, "hayvan_son_guncelleme": mevcut["_olusturma_surumu"]}
+        raise HTTPException(409, "Bu aşı/prosedür kimliği zaten kullanılıyor.")
+    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
+    surum = sonraki_surum_zamani(db_hayvan.son_guncelleme)
+    yeni.update(_olusturma_izi=iz, _olusturma_surumu=surum)
     veri.setdefault("asi_prosedurler", []).append(yeni)
     audit_kaydi(
         db, kullanici, "asi_prosedur_olustur", "Aşı/prosedür kaydı oluşturuldu.",
         ciftlik_id=veri.get("ciftlik_id"), hedef_tipi="hayvan", hedef_id=db_hayvan.id,
     )
-    hayvan_sonuc = response_kaydet(db, db_hayvan, veri, include_photo_urls=False)
+    hayvan_sonuc = response_kaydet(db, db_hayvan, veri, son_guncelleme=surum, include_photo_urls=False)
     return {**yeni, "hayvan_id": db_hayvan.id, "hayvan_son_guncelleme": hayvan_sonuc.get("son_guncelleme")}
 
 
@@ -3115,9 +3206,9 @@ def create_dogum(
         raise HTTPException(status_code=400, detail="Erkek hayvana doğum kaydı eklenemez.")
     yeni = normalize_dogum(model_verisi(dogum), yeni=True)
     dogum_tarihi = parse_tarih(yeni.get("tarih"), "Doğum tarihi", zorunlu=True)
-    anne_dogum_tarihi = parse_tarih(anne.get("dogum_tarihi"), "Anne doğum tarihi")
-    if anne_dogum_tarihi and dogum_tarihi < anne_dogum_tarihi:
-        raise HTTPException(status_code=400, detail="Doğum tarihi annenin doğum tarihinden önce olamaz.")
+    if dogum_tarihi is None:
+        raise HTTPException(400, "Yeni doğum kaydı için geçerli bir tarih gereklidir.")
+    anne_dogum_tarihini_kontrol(anne, dogum_tarihi)
     gebelik_tarihi = parse_tarih(anne.get("gebelik_tarihi"), "Gebelik tarihi")
     if gebelik_tarihi and dogum_tarihi < gebelik_tarihi:
         raise HTTPException(status_code=400, detail="Doğum tarihi gebelik başlangıcından önce olamaz.")
@@ -3196,13 +3287,7 @@ def create_dogum(
 
     yeni["yavrular"] = kaydedilen_yavrular
     anne.setdefault("dogumlar", []).append(yeni)
-    if not anne.get("olu"):
-        anne["gebe_mi"] = False
-        anne["gebelik_tarihi"] = None
-        anne["aktif_tohumlama_id"] = None
-        anne["cins"] = "Sağmal İnek"
-        anne["durum"] = "Sağmal İnek"
-        anne["durum_notu"] = "Sağmal İnek"
+    dogum_sonrasi_durum(anne)
     audit_kaydi(
         db, kullanici, "dogum_olustur", "Doğum/laktasyon kaydı oluşturuldu.",
         ciftlik_id=anne.get("ciftlik_id"), hedef_tipi="hayvan", hedef_id=db_hayvan.id,
@@ -3230,12 +3315,14 @@ def update_dogum(
     mevcut_kayit = nested_kayit_bul(veri.setdefault("dogumlar", []), dogum_ref, "Doğum")
     eski_tarih = mevcut_kayit.get("tarih")
     kayit = dict(mevcut_kayit)
-    kayit.update(model_verisi(dogum, exclude_unset=True))
+    degisiklikler = model_verisi(dogum, exclude_unset=True)
+    # The profile editor only changes birth details, not calf links.
+    degisiklikler.pop("yavrular", None)
+    kayit.update(degisiklikler)
     kayit = normalize_dogum(kayit)
-    anne_dogum = parse_tarih(veri.get("dogum_tarihi"), "Anne doğum tarihi")
     dogum_tarihi = parse_tarih(kayit.get("tarih"), "Doğum tarihi", zorunlu=True)
-    if anne_dogum and dogum_tarihi < anne_dogum:
-        raise HTTPException(status_code=400, detail="Doğum tarihi annenin doğum tarihinden önce olamaz.")
+    if eski_tarih != kayit.get("tarih"):
+        anne_dogum_tarihini_kontrol(veri, dogum_tarihi)
     for index, mevcut in enumerate(veri["dogumlar"]):
         if mevcut is kayit or mevcut.get("id") == kayit.get("id"):
             veri["dogumlar"][index] = kayit
@@ -3411,7 +3498,7 @@ def dogum_senkron(
             if eski["id"] not in yeni_tohumlamalar:
                 raise doguma_bagli_tohumlama_silme_hatasi()
             doguma_bagli_tohumlama_duzenleme_kontrolu(onceki, eski, yeni_tohumlamalar[eski["id"]])
-    alt_kayit_tarihlerini_kontrol(veri)
+    alt_kayit_tarihlerini_kontrol(veri, onceki)
     foto_erisim_kontrol(veri, kullanici, mevcut=onceki)
     kupe_cakismasi_kontrol(db, veri, haric_id=anne_db.id, ciftlik_id=anne_db.ciftlik_id)
     baglantilar = {}
@@ -4347,7 +4434,9 @@ def yedek_verisi(db: Session) -> dict:
     ]
     kullanicilar = [kullanici_payload(k) for k in db.query(models.Kullanici).order_by(models.Kullanici.kullanici_adi).all()]
     hayvanlar = [db_hayvandan_payload(h, include_photo_urls=False) for h in db.query(models.Hayvan).order_by(models.Hayvan.id).all()]
-    gecmis = db.query(models.IslemGecmisi).order_by(models.IslemGecmisi.zaman.desc()).limit(500).all()
+    gecmis = sorted(db.query(models.IslemGecmisi), key=lambda k: (
+        parse_zaman_sessiz(k.zaman) or datetime.min, k.id,
+    ), reverse=True)[:500]
     secenekler = [{k: getattr(row, k) for k in ("id", "ciftlik_id", "tur", "ad")}
                   for row in db.query(models.TohumlamaSecenegi)]
     olaylar = [olay_payload(row) for row in db.query(models.HayvanOlay)]

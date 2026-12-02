@@ -44,6 +44,7 @@ from alp_ziraat_is_kurallari import (
     laktasyon_ozeti,
     son_dogum_kaydi,
     laktasyon_kayitlarini_birlestir,
+    tarih_oku,
 )
 
 class ApiHatasi(Exception):
@@ -59,7 +60,7 @@ class IstemciKisitlamasi(ApiHatasi):
 
 
 VARSAYILAN_API_URL = "https://alp-hayvan-takip-api.onrender.com"
-APP_VERSION = "2.4"
+APP_VERSION = "2.5"
 GITHUB_REPO = "malp03/alp-hayvan-takip-api"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_SETUP_ASSET = "ALP_Ziraat_Suru_Takip_Setup.exe"
@@ -4700,6 +4701,29 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         pencere.lift(parent)
         liste_yenile()
 
+    def sifre_degistir_ve_oturumu_yenile(self, eski, yeni):
+        hatirla = self.hatirlanan_giris_kaydi_var_mi()
+        kullanici = self.api_kullanici or {}
+        kullanici_adi = kullanici.get("kullanici_adi") or getattr(self, "_offline_kullanici_adi", None)
+        self.api_istek("POST", "/api/auth/change-password",
+                       {"eski_sifre": eski, "yeni_sifre": yeni}, timeout=20)
+        self.api_token = None
+        self.taninan_bilgisayar_temizle()
+        self._offline_kullanici_adi = kullanici_adi
+        self._offline_sifre = yeni
+        self.offline_auth_kaydet(kullanici_adi, yeni, kullanici)
+        try:
+            self.api_online_oturum_ac()
+        except ApiHatasi as hata:
+            self.api_offline_oturum = True
+            self.api_baglanti_durumu_ata("offline", hata)
+            return "Şifreniz değiştirildi. Oturum yenilenemedi; bağlantı gelince yeni şifreyle tekrar deneyin."
+        if hatirla:
+            token = self.taninan_bilgisayar_token_al()
+            if not self.taninan_bilgisayar_kaydet(token, self.api_kullanici):
+                return "Şifreniz değiştirildi. Bu bilgisayarı hatırlama kaydı yenilenemedi."
+        return None
+
     def sifre_degistir_penceresi(self, parent=None):
         parent = parent or self.root
         if not self.online_islem_gerekli("Sifre degistirme", parent):
@@ -4716,13 +4740,11 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         if yeni != tekrar:
             return messagebox.showerror("Sifre Degistir", "Yeni sifreler ayni degil.", parent=parent)
         try:
-            self.api_istek(
-                "POST",
-                "/api/auth/change-password",
-                {"eski_sifre": eski, "yeni_sifre": yeni},
-                timeout=20,
-            )
-            messagebox.showinfo("Sifre Degistir", "Sifreniz degistirildi.", parent=parent)
+            uyari = self.sifre_degistir_ve_oturumu_yenile(eski, yeni)
+            if uyari:
+                messagebox.showwarning("Sifre Degistir", uyari, parent=parent)
+            else:
+                messagebox.showinfo("Sifre Degistir", "Sifreniz degistirildi.", parent=parent)
         except ApiHatasi as e:
             messagebox.showerror("Sifre Degistir", str(e), parent=parent)
 
@@ -10149,6 +10171,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
 
     def dogum_islemi_kaydet(self, anne_id, tarih, yavru_bilgileri):
         onceki_anne = copy.deepcopy(self.hayvanlar[anne_id])
+        anne_dogum = tarih_oku(onceki_anne.get("dogum_tarihi"))
+        dogum = tarih_oku(tarih)
+        if not dogum or (anne_dogum and dogum <= anne_dogum):
+            raise ValueError("Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.")
         dogum_id = uuid.uuid4().hex
         ciftlik_id = onceki_anne.get("ciftlik_id") or (getattr(self, "api_kullanici", None) or {}).get("ciftlik_id")
         if self.admin_mi():
@@ -10314,8 +10340,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 anne_dogum_dt = self.tarih_coz(anne_hayvan.get('dogum_tarihi', ''), "Anne doğum tarihi", parent=dogum_window)
                 if anne_dogum_dt is None:
                     return
-                if dogum_dt < anne_dogum_dt:
-                    return messagebox.showerror("Hata", "Doğum tarihi, annenin doğum tarihinden önce olamaz.", parent=dogum_window)
+                if dogum_dt <= anne_dogum_dt:
+                    return messagebox.showerror("Hata", "Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.", parent=dogum_window)
                 if anne_hayvan.get('gebelik_tarihi'):
                     gebelik_dt = self.tarih_coz(anne_hayvan['gebelik_tarihi'], "Gebelik başlangıç tarihi", parent=dogum_window)
                     if gebelik_dt is None:
@@ -11242,10 +11268,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                     if bitis
                     else None
                 )
-                if anne_dogum and yeni_dogum and yeni_dogum < anne_dogum:
+                if anne_dogum and yeni_dogum and yeni_dogum <= anne_dogum and tarih != kayit.get("tarih"):
                     return messagebox.showerror(
                         "Hata",
-                        "Doğum tarihi annenin doğum tarihinden önce olamaz.",
+                        "Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.",
                         parent=dialog,
                     )
                 if yeni_bitis and yeni_dogum and yeni_bitis < yeni_dogum:
