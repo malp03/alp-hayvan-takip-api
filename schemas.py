@@ -15,8 +15,13 @@ class AlpModel(BaseModel):
 
 class KesimBilgisi(AlpModel):
     tarih: Optional[str] = None
-    kilo: Optional[Any] = None
+    kilo: Optional[float | str] = None
     yas_gun: Optional[int] = None
+
+
+class SatisBilgisi(AlpModel):
+    tarih: Optional[str] = None
+    not_: Optional[str] = Field(default=None, alias="not", max_length=16000)
 
 
 class CiftlikBase(AlpModel):
@@ -67,8 +72,8 @@ class KullaniciResponse(KullaniciBase):
 
 
 class LoginRequest(AlpModel):
-    kullanici_adi: str
-    sifre: str
+    kullanici_adi: str = Field(min_length=1, max_length=160)
+    sifre: str = Field(min_length=1, max_length=1024)
 
 
 class LoginResponse(AlpModel):
@@ -210,7 +215,7 @@ class HayvanBase(AlpModel):
     kesim_bilgisi: Optional[KesimBilgisi] = None
     satildi: bool = False
     satis_tarihi: Optional[str] = None
-    satis_bilgisi: Optional[Dict[str, Any]] = None
+    satis_bilgisi: Optional[SatisBilgisi] = None
     arsivli: bool = False
     arsiv_tarihi: Optional[str] = None
     foto_data: Optional[str] = None
@@ -231,6 +236,7 @@ class HayvanCreate(HayvanBase):
 
 class HayvanUpdate(AlpModel):
     ciftlik_id: Optional[str] = None
+    ciftlik_ad: Optional[str] = None
     kupe_no: Optional[str] = None
     resmi_kupe_no: Optional[str] = None
     ciftlik_kupe_no: Optional[str] = None
@@ -257,7 +263,7 @@ class HayvanUpdate(AlpModel):
     kesim_bilgisi: Optional[KesimBilgisi] = None
     satildi: Optional[bool] = None
     satis_tarihi: Optional[str] = None
-    satis_bilgisi: Optional[Dict[str, Any]] = None
+    satis_bilgisi: Optional[SatisBilgisi] = None
     arsivli: Optional[bool] = None
     arsiv_tarihi: Optional[str] = None
     foto_data: Optional[str] = None

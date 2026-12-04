@@ -51,13 +51,15 @@ def main():
     api_url = os.environ.get("ALP_API_URL", "").rstrip("/")
     username = os.environ.get("ALP_BACKUP_USERNAME", "")
     password = os.environ.get("ALP_BACKUP_PASSWORD", "")
+    service_token = os.environ.get("ALP_BACKUP_SERVICE_TOKEN", "").strip()
+    remote_only = os.environ.get("ALP_BACKUP_REMOTE_ONLY") == "1"
     output_dir = pathlib.Path(os.environ.get("ALP_BACKUP_DIR", "backups/server"))
     keep = int(os.environ.get("ALP_BACKUP_KEEP", "30"))
     attempts = int(os.environ.get("ALP_BACKUP_RETRIES", "5"))
     login_timeout = int(os.environ.get("ALP_BACKUP_LOGIN_TIMEOUT", "90"))
     download_timeout = int(os.environ.get("ALP_BACKUP_DOWNLOAD_TIMEOUT", "180"))
 
-    if not api_url or not username or not password:
+    if not api_url or (not (service_token and remote_only) and (not username or not password)):
         print("ALP_API_URL, ALP_BACKUP_USERNAME ve ALP_BACKUP_PASSWORD zorunludur.", file=sys.stderr)
         return 2
 
@@ -69,6 +71,16 @@ def main():
         attempts=attempts,
         label="API health",
     )
+
+    if service_token and remote_only:
+        result = request_json_retry(
+            "POST", f"{api_url}/api/yedek/zamanlanmis", token=service_token,
+            timeout=download_timeout, attempts=attempts, label="Zamanlanmış özel yedek",
+        )
+        if not isinstance(result, dict) or result.get("status") != "ok" or not result.get("bytes"):
+            raise RuntimeError("Özel yedek kaydedildiği doğrulanamadı.")
+        print("Zamanlanmış yedek özel depoya kaydedildi.")
+        return 0
 
     login = request_json_retry(
         "POST",
@@ -83,7 +95,7 @@ def main():
         print("API token alinamadi.", file=sys.stderr)
         return 3
 
-    if os.environ.get("ALP_BACKUP_REMOTE_ONLY") == "1":
+    if remote_only:
         result = request_json_retry(
             "POST", f"{api_url}/api/yedek/ozel", token=token,
             timeout=download_timeout, attempts=attempts, label="Özel yedek",

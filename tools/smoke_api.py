@@ -205,6 +205,7 @@ def main():
         env.pop(key, None)
     env["APPDATA"] = tmp
     env["ALP_SMOKE_TEST"] = "1"
+    env["ALP_ALLOW_TEST_RESET"] = "1"
     env["DATABASE_URL"] = "sqlite:///" + str(db_path).replace("\\", "/")
     env["ALP_AUTH_SECRET"] = "smoke-test-auth-secret-at-least-32-characters"
     env["ALP_BOOTSTRAP_ADMIN_USERNAME"] = "admin"

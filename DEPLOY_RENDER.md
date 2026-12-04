@@ -70,10 +70,16 @@ oturumlari veya cihazdaki senkron kuyrugunu silmez. Istemci ilk kez sunucuya
 ulasana kadar yeni bir kisitlamayi bilemez; sunucuya ulasan islemlerde API kurali uygular.
 Kisitlamayi kaldirmak icin ilgili ortam ayarini bosalt ve servisin yeni ayarla
 calistigini dogrula. Bakim modu sirasinda API yedegi de durur; bakimdan once
-guncel yedegi al. Eski istemci engeli acikken yedekleme is akisi Windows
-uyumlu protokol surumu `2.3` bildirir; Windows minimumu ileride artarsa GitHub
+guncel yedegi al. Servis tokeni yapilandirilmamissa yedekleme is akisi Windows
+uyumlu protokol surumu `2.5` bildirir; Windows minimumu ileride artarsa GitHub
 Actions degiskeni `ALP_BACKUP_WINDOWS_PROTOCOL_VERSION` degerini de guncelle.
 Minimumlari acmadan once yeni is akisiyla yedek alindigini dogrula.
+
+Servis tokeniyle zamanlanmis yedegi ve bagimsiz hedefi ayarlamak icin
+[`SERVER_BACKUPS.md`](SERVER_BACKUPS.md) dosyasina bak. API belgeleri varsayilan
+olarak kapalidir; sadece gelistirme ortaminda `ALP_ENABLE_API_DOCS=1` ile ac.
+Test sifirlama ve temizlik sadece depolama baglantisi olmayan, acikca
+etkinlestirilmis yerel SQLite test ortaminda calisir.
 
 ## Android Uygulama Ici Guncelleme
 

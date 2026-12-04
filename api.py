@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -22,7 +23,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from PIL import Image, ImageOps
-from sqlalchemy import extract, or_, text as sql_text
+from sqlalchemy import case, extract, func, or_, text as sql_text
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -39,10 +40,46 @@ from database import (
 )
 import models
 import schemas
-from alp_ziraat_is_kurallari import normalize_yasam_dongusu, sut_isletmesi_ozeti
+from alp_ziraat_is_kurallari import normalize_yasam_dongusu, son_dogum_kaydi, sut_isletmesi_ozeti
 
 
-app = FastAPI(title="ALP Ziraat Sürü Takip API", version="1.0.0")
+api_docs = os.getenv("ALP_ENABLE_API_DOCS") == "1"
+app = FastAPI(title="ALP Ziraat Sürü Takip API", version="1.0.0",
+              docs_url="/docs" if api_docs else None,
+              redoc_url="/redoc" if api_docs else None,
+              openapi_url="/openapi.json" if api_docs else None)
+logger = logging.getLogger(__name__)
+
+
+class IstekBoyutuSiniri:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
+            return await self.app(scope, receive, send)
+        yol = scope["path"].rstrip("/")
+        limit = (40 if yol.endswith("/fotograflar") else 12) * 1024 * 1024
+        if yol.startswith("/api/auth/"):
+            limit = 16 * 1024
+        boyut = 0
+        mesaj = "İstek boyutu izin verilen sınırı aşıyor."
+        uzunluk = dict(scope["headers"]).get(b"content-length", b"0")
+        if uzunluk.isdigit() and int(uzunluk) > limit:
+            return await JSONResponse({"detail": mesaj}, status_code=413)(scope, receive, send)
+
+        async def sinirli_receive():
+            nonlocal boyut
+            parca = await receive()
+            boyut += len(parca.get("body", b""))
+            if boyut > limit:
+                raise HTTPException(413, mesaj)
+            return parca
+
+        await self.app(scope, sinirli_receive, send)
+
+
+app.add_middleware(IstekBoyutuSiniri)
 
 ANDROID_APK_PATH = r"/malp03/alp-hayvan-takip-api/releases/download/[A-Za-z0-9._-]+/ALP_Ziraat_Suru_Takip_Mobil[A-Za-z0-9._-]*\.apk"
 ANDROID_APK_MAX_BYTES = 256 * 1024 * 1024
@@ -95,7 +132,7 @@ def istemci_politikasi(istek: Request) -> Dict[str, Any]:
 async def istemci_politikasini_uygula(istek: Request, call_next):
     yol = istek.url.path.rstrip("/")
     if (istek.method != "OPTIONS" and yol.startswith("/api/")
-            and yol not in {"/api/health", "/api/client-policy", "/api/android-update"}):
+            and yol not in {"/api/health", "/api/client-policy", "/api/android-update", "/api/yedek/zamanlanmis"}):
         politika = istemci_politikasi(istek)
         if politika["code"] != "ok":
             kod = 423 if politika["code"] == "maintenance" else 426
@@ -108,11 +145,33 @@ def istemci_politikasi_goster(istek: Request):
     return JSONResponse(istemci_politikasi(istek), headers={"Cache-Control": "no-store"})
 
 
-def android_guncelleme_bilgisi():
+ANDROID_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64"}
+
+
+def android_guncelleme_bilgisi(abi_sirasi=""):
     try:
         veri = json.loads(os.getenv("ALP_ANDROID_UPDATE", "") or "{}")
         if not isinstance(veri, dict):
             return None
+        genel = android_paketini_dogrula(veri)
+        if genel is None:
+            return None
+        varyantlar = veri.get("variants")
+        if isinstance(varyantlar, dict):
+            for abi in abi_sirasi.split(","):
+                if abi not in ANDROID_ABIS or not isinstance(varyantlar.get(abi), dict):
+                    continue
+                paket = android_paketini_dogrula({**genel, **varyantlar[abi]})
+                if (paket and paket["version"] == genel["version"] and paket["build"] == genel["build"]
+                        and paket["url"].endswith(f"_{abi}.apk")):
+                    return {**paket, **({"mandatory": genel["mandatory"]} if "mandatory" in genel else {})}
+        return genel
+    except (ValueError, TypeError):
+        return None
+
+
+def android_paketini_dogrula(veri):
+    try:
         surum = veri.get("version")
         build = veri.get("build")
         boyut = veri.get("size")
@@ -128,14 +187,15 @@ def android_guncelleme_bilgisi():
         if (url.scheme != "https" or url.netloc != "github.com" or url.query or url.fragment
                 or not re.fullmatch(ANDROID_APK_PATH, url.path)):
             return None
-        return {"version": surum, "build": build, "size": boyut, "sha256": hash_degeri.lower(), "url": adres}
+        return {"version": surum, "build": build, "size": boyut, "sha256": hash_degeri.lower(), "url": adres,
+                **({"mandatory": veri["mandatory"]} if type(veri.get("mandatory")) is bool else {})}
     except (ValueError, TypeError):
         return None
 
 
 @app.get("/api/android-update")
-def android_guncellemesini_goster():
-    return JSONResponse({"update": android_guncelleme_bilgisi()}, headers={"Cache-Control": "no-store"})
+def android_guncellemesini_goster(abi: str = Query(default="", max_length=100)):
+    return JSONResponse({"update": android_guncelleme_bilgisi(abi)}, headers={"Cache-Control": "no-store"})
 
 cors_origins = [
     origin.strip()
@@ -248,12 +308,22 @@ def stabil_alt_kayit_id(hayvan_id: str, tip: str, index: int, veri: Dict[str, An
 
 
 def model_verisi(model: Any, *, exclude_unset: bool = False) -> Dict[str, Any]:
-    if hasattr(model, "model_dump"):
-        return model.model_dump(
-            exclude_unset=exclude_unset,
-            by_alias=True,
-        )
-    return model.dict(exclude_unset=exclude_unset, by_alias=True)
+    def alanlari_sec(deger, alan=""):
+        if hasattr(deger, "model_fields_set"):
+            return {
+                (ozellik.serialization_alias or ozellik.alias or ad): alanlari_sec(getattr(deger, ad), ad)
+                for ad, ozellik in type(deger).model_fields.items()
+                if not exclude_unset or ad in deger.model_fields_set
+            }
+        if isinstance(deger, list):
+            if len(deger) > 5000:
+                raise HTTPException(422, "Liste boyutu izin verilen sınırı aşıyor.")
+            return [alanlari_sec(item, alan) for item in deger]
+        if isinstance(deger, str) and alan not in {"foto_data", "foto_datas"} and len(deger) > 16000:
+            raise HTTPException(422, "Alan uzunluğu izin verilen sınırı aşıyor.")
+        return deger
+
+    return alanlari_sec(model)
 
 
 def b64_encode(data: bytes) -> str:
@@ -393,6 +463,37 @@ def require_admin(kullanici: models.Kullanici = Depends(get_current_user)) -> mo
     if kullanici.rol != "admin":
         raise HTTPException(status_code=403, detail="Bu işlem için admin yetkisi gerekir.")
     return kullanici
+
+
+def test_temizligi_izinli():
+    if (engine.dialect.name != "sqlite" or os.getenv("ALP_SMOKE_TEST") != "1"
+            or os.getenv("ALP_ALLOW_TEST_RESET") != "1" or storage_aktif_mi()):
+        raise HTTPException(404, "Bu işlem yalnızca açıkça etkinleştirilmiş yerel test ortamında kullanılabilir.")
+
+
+def giris_denemesini_sinirla(db, istek, kullanici_adi):
+    pencere_suresi = 300
+    simdi_saniye = int(time.time())
+    pencere = simdi_saniye // pencere_suresi
+    adres = istek.client.host if istek.client else "unavailable"
+    model = models.GirisDenemePenceresi
+    insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    sinir_asildi = False
+    for kapsam, sinir in ((f"address:{adres}", 120), (f"account:{kullanici_adi}", 10)):
+        anahtar = hashlib.sha256(kapsam.encode()).hexdigest()
+        ekle = insert(model).values(anahtar=anahtar, pencere=pencere, adet=1)
+        adet = db.execute(ekle.on_conflict_do_update(
+            index_elements=[model.anahtar, model.pencere], set_={"adet": model.adet + 1}
+        ).returning(model.adet)).scalar_one()
+        if adet > sinir:
+            sinir_asildi = True
+            break
+    db.query(model).filter(model.pencere < pencere - 1).delete(synchronize_session=False)
+    db.commit()
+    if sinir_asildi:
+        logger.warning("Login limit reached.")
+        raise HTTPException(429, "Çok fazla giriş denemesi. Biraz bekleyin.",
+                            headers={"Retry-After": str(pencere_suresi - simdi_saniye % pencere_suresi)})
 
 
 def sifre_gucu_kontrol(sifre: str) -> None:
@@ -587,6 +688,8 @@ def fotograf_sikistir(mime: str, data: bytes) -> tuple[str, bytes]:
         )
     try:
         with Image.open(io.BytesIO(data)) as img:
+            if img.width * img.height > 16_000_000 or max(img.size) > 8000:
+                raise HTTPException(413, "Fotoğrafın piksel boyutu çok büyük.")
             img = ImageOps.exif_transpose(img)
             if img.mode in {"RGBA", "LA"} or (img.mode == "P" and "transparency" in img.info):
                 rgba = img.convert("RGBA")
@@ -1067,6 +1170,8 @@ def sonraki_surum_zamani(
 ) -> str:
     """Kayit surumunu, ayni saniyedeki islemlerde bile monoton ilerletir."""
     mevcut = parse_zaman_sessiz(mevcut_zaman)
+    if mevcut and mevcut > simdi_dt() + timedelta(minutes=5):
+        mevcut = None
     onerilen = parse_zaman_sessiz(onerilen_zaman)
     aday = (onerilen or simdi_dt()).replace(microsecond=0)
     if mevcut and aday <= mevcut:
@@ -1092,6 +1197,8 @@ def alt_kayit_cakisma_kontrol(
     if not beklenen_son_guncelleme:
         return
     beklenen = parse_zaman_sessiz(beklenen_son_guncelleme)
+    if not beklenen:
+        raise eski_degisim_cakismasi(db_hayvan.son_guncelleme)
     mevcut = parse_zaman_sessiz(db_hayvan.son_guncelleme)
     if beklenen and mevcut and beklenen != mevcut:
         raise eski_degisim_cakismasi(db_hayvan.son_guncelleme)
@@ -1189,6 +1296,17 @@ def normalize_asi(veri: Dict[str, Any], *, yeni: bool = False) -> Dict[str, Any]
     sonuc["sonraki_tarih"] = bos_yoksa_none(sonuc.get("sonraki_tarih"))
     sonuc["not"] = sonuc.pop("not_", sonuc.get("not", "")) or ""
     return sonuc
+
+
+def alt_kayit_olusturma_izi(kayitlar, yeni, kullanici):
+    iz = hashlib.sha256(json.dumps([kullanici.id, yeni], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    for mevcut in kayitlar or []:
+        if mevcut.get("id") != yeni["id"]:
+            continue
+        if mevcut.get("_olusturma_izi") == iz and mevcut.get("_olusturma_surumu"):
+            return iz, mevcut
+        raise HTTPException(409, "Bu kayıt kimliği zaten kullanılıyor.")
+    return iz, None
 
 
 def normalize_dogum(veri: Dict[str, Any], *, yeni: bool = False) -> Dict[str, Any]:
@@ -1428,12 +1546,13 @@ def db_hayvana_yaz(db: Session, db_hayvan: models.Hayvan, veri: Dict[str, Any]) 
     if isinstance(eski_veri, dict):
         if eski_veri.get("_olusturma_surumu"):
             veri["_olusturma_surumu"] = eski_veri["_olusturma_surumu"]
-        eski_asilar = {a.get("id"): a for a in eski_veri.get("asi_prosedurler") or [] if isinstance(a, dict)}
-        for asi in veri["asi_prosedurler"]:
-            onceki = eski_asilar.get(asi.get("id"), {})
-            for alan in ("_olusturma_izi", "_olusturma_surumu"):
-                if onceki.get(alan):
-                    asi[alan] = onceki[alan]
+        for liste in ("asi_prosedurler", "tohumlamalar", "dogumlar"):
+            eskiler = {k.get("id"): k for k in eski_veri.get(liste) or [] if isinstance(k, dict)}
+            for kayit in veri[liste]:
+                onceki = eskiler.get(kayit.get("id"), {})
+                for alan in ("_olusturma_izi", "_olusturma_surumu", "_olusturma_yavru_surumleri"):
+                    if onceki.get(alan):
+                        kayit[alan] = onceki[alan]
         eski_dogumlar = {d.get("id"): d for d in eski_veri.get("dogumlar") or [] if isinstance(d, dict)}
         for dogum in veri["dogumlar"]:
             onceki = eski_dogumlar.get(dogum.get("id"), {})
@@ -1497,18 +1616,15 @@ def hayvan_bul(db: Session, ref: str, kullanici: Optional[models.Kullanici] = No
     sorgu = db.query(models.Hayvan)
     if kullanici and kullanici.rol != "admin":
         sorgu = sorgu.filter(models.Hayvan.ciftlik_id == kullanici.ciftlik_id)
-    if yazma:
-        sorgu = sorgu.with_for_update()
-    hayvan = sorgu.filter(models.Hayvan.id == ref_metin).first()
+    kesin = sorgu.with_for_update() if yazma else sorgu
+    hayvan = kesin.filter(models.Hayvan.id == ref_metin).first()
     if hayvan:
         return hayvan
-    ref_kupe = ref_metin.upper()
-    hayvan = sorgu.filter(
-        or_(
-            models.Hayvan.resmi_kupe_no == ref_kupe,
-            models.Hayvan.ciftlik_kupe_no == ref_kupe,
-        )
-    ).first()
+    ref_kupe = kupe_eslesme_anahtari(ref_metin)
+    eslesenler = kupe_eslesen_idler(sorgu, {ref_kupe}, limit=2)
+    if len(eslesenler) > 1:
+        raise HTTPException(409, "Bu küpe birden fazla hayvana ait. Çiftlikten doğru hayvanı seçin.")
+    hayvan = kesin.filter(models.Hayvan.id == eslesenler[0]).first() if eslesenler else None
     if hayvan and kullanici:
         ciftlik_erisim_kontrol(kullanici, hayvan.ciftlik_id)
     if not hayvan:
@@ -1538,7 +1654,7 @@ def kupe_cakismasi_kontrol(
     haric_id: Optional[str] = None,
     ciftlik_id: Optional[str] = None,
 ) -> None:
-    kupeler = [k for k in {veri.get("resmi_kupe_no"), veri.get("ciftlik_kupe_no")} if k]
+    kupeler = {kupe_eslesme_anahtari(veri.get(k)) for k in ("resmi_kupe_no", "ciftlik_kupe_no")} - {""}
     if not kupeler:
         raise HTTPException(status_code=400, detail="En az bir küpe numarası girilmelidir.")
     sorgu = db.query(models.Hayvan)
@@ -1546,15 +1662,8 @@ def kupe_cakismasi_kontrol(
         sorgu = sorgu.filter(models.Hayvan.id != haric_id)
     if ciftlik_id:
         sorgu = sorgu.filter(models.Hayvan.ciftlik_id == ciftlik_id)
-    for kupe in kupeler:
-        mevcut = sorgu.filter(
-            or_(
-                models.Hayvan.resmi_kupe_no == kupe,
-                models.Hayvan.ciftlik_kupe_no == kupe,
-            )
-        ).first()
-        if mevcut and mevcut.id != haric_id:
-            raise HTTPException(status_code=400, detail=f"{kupe} küpe numarası bu çiftlikte zaten kayıtlı.")
+    if kupe_eslesen_idler(sorgu, kupeler, limit=1):
+        raise HTTPException(status_code=400, detail="Bu küpe numarası çiftlikte zaten kayıtlı.")
 
 
 def hayvan_kimlik_yazma_kilidi(db: Session) -> None:
@@ -1569,6 +1678,18 @@ def hayvan_kimlik_yazma_kilidi(db: Session) -> None:
 
 def kupe_eslesme_anahtari(deger: Any) -> str:
     return re.sub(r"\s+", "", metin(deger, upper=True))
+
+
+def kupe_eslesen_idler(sorgu, kupeler, *, limit):
+    sonuc = []
+    for kimlik, resmi, ciftlik in sorgu.with_entities(
+        models.Hayvan.id, models.Hayvan.resmi_kupe_no, models.Hayvan.ciftlik_kupe_no,
+    ).yield_per(250):
+        if any(kupe_eslesme_anahtari(k) in kupeler for k in (resmi, ciftlik) if k):
+            sonuc.append(kimlik)
+            if len(sonuc) == limit:
+                break
+    return sonuc
 
 
 def hayvan_kupe_anahtarlari(veri: Dict[str, Any]) -> set[str]:
@@ -1683,7 +1804,9 @@ def annenin_dogum_kaydina_yavru_ekle(
     anne_id, etkilenenler = None, []
     for aday in olasi_anneler:
         aday_veri = db_hayvandan_payload(aday, include_photo_urls=False)
-        if not anne_id and aday.ciftlik_id == ciftlik_id and anne_kupe in hayvan_kupe_anahtarlari(aday_veri):
+        if aday.ciftlik_id == ciftlik_id and anne_kupe in hayvan_kupe_anahtarlari(aday_veri):
+            if anne_id:
+                raise HTTPException(409, "Anne küpesi birden fazla hayvana ait. Anne kaydını doğrulayın.")
             anne_id = aday.id
         if (aday.id == anne_id or (onceki and any(
             yavru_baglantisi_eslesir(y, cocuk_db.id, anahtarlar)
@@ -1911,6 +2034,8 @@ def anne_dogum_tarihini_kontrol(anne, tarih):
     anne_dogum = parse_tarih_sessiz(anne.get("dogum_tarihi"))
     if anne_dogum and tarih and tarih <= anne_dogum:
         raise HTTPException(400, "Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.")
+    if anne_dogum and tarih and (tarih - anne_dogum).days < 365:
+        raise HTTPException(400, "12 aylıktan küçük hayvana doğum kaydı eklenemez.")
 
 
 def dogum_sonrasi_durum(anne):
@@ -2064,6 +2189,12 @@ def uyarilari_hesapla(hayvanlar: Iterable[Dict[str, Any]]) -> List[Dict[str, Any
         if not hayvan_aktif_mi(veri):
             continue
         kupe = veri.get("ciftlik_kupe_no") or veri.get("resmi_kupe_no") or veri.get("id")
+        if "Sağmal İnek" in (veri.get("cins"), veri.get("durum")) and not son_dogum_kaydi(veri):
+            uyarilar.append({
+                "hayvan_id": veri["id"], "kupe_no": kupe, "tip": "Eksik veri",
+                "mesaj": "Laktasyon numarası veya son doğum tarihi eksik.",
+                "kalan_gun": 0, "durum": "uyarı",
+            })
         son = en_son_tohumlama(veri)
         if son and son.get("gebe_mi") is None:
                 t_tarihi = parse_tarih_sessiz(son.get("tarih"))
@@ -2150,10 +2281,12 @@ def health(istek: Request, response: Response, db: Session = Depends(get_db)):
 
 
 @app.post("/api/auth/login", response_model=schemas.LoginResponse)
-def login(giris: schemas.LoginRequest, db: Session = Depends(get_db)):
+def login(giris: schemas.LoginRequest, istek: Request, db: Session = Depends(get_db)):
     kullanici_adi = giris.kullanici_adi.strip().lower()
+    giris_denemesini_sinirla(db, istek, kullanici_adi)
     kullanici = db.query(models.Kullanici).filter_by(kullanici_adi=kullanici_adi).with_for_update().first()
     if not kullanici or not kullanici.aktif or not sifre_dogrula(giris.sifre, kullanici.sifre_hash):
+        logger.warning("Password login rejected.")
         raise HTTPException(status_code=401, detail="Kullanıcı adı veya şifre hatalı.")
     kullanici.son_giris = simdi()
     audit_kaydi(
@@ -2621,6 +2754,7 @@ def create_hayvan(
 ):
     hayvan_kimlik_yazma_kilidi(db)
     veri = normalize_hayvan(model_verisi(hayvan))
+    veri["son_guncelleme"] = simdi()
     hedef_ciftlik_id = kullanici_ciftlik_id(kullanici, veri.get("ciftlik_id"))
     if not hedef_ciftlik_id:
         raise HTTPException(status_code=400, detail="Hayvan kaydı için çiftlik seçilmelidir.")
@@ -2628,7 +2762,7 @@ def create_hayvan(
     ciftlik_bul(db, veri["ciftlik_id"])
     foto_erisim_kontrol(veri, kullanici)
     silinmis_hayvan_kimligini_kontrol_et(db, veri["id"])
-    ham = model_verisi(hayvan, exclude_unset=True)
+    ham = hayvan.model_dump(exclude_unset=True, by_alias=True)
     ham.pop("son_guncelleme", None)
     olusturma_izi = hashlib.sha256(json.dumps(
         [kullanici.id, hedef_ciftlik_id, ham], sort_keys=True, ensure_ascii=False,
@@ -2730,7 +2864,8 @@ def update_hayvan(
         onceki_dogumlar,
         veri.get("dogumlar") or [],
     )
-    kupe_cakismasi_kontrol(db, veri, haric_id=db_hayvan.id, ciftlik_id=veri.get("ciftlik_id"))
+    if any(veri.get(k) != onceki_fotograflar.get(k) for k in ("resmi_kupe_no", "ciftlik_kupe_no", "ciftlik_id")):
+        kupe_cakismasi_kontrol(db, veri, haric_id=db_hayvan.id, ciftlik_id=veri.get("ciftlik_id"))
     if any(veri.get(k) != onceki_fotograflar.get(k) for k in (
         "anne_kupe", "dogum_tarihi", "ciftlik_id", "resmi_kupe_no", "ciftlik_kupe_no", "kupe_no",
     )):
@@ -2744,7 +2879,7 @@ def update_hayvan(
         hedef_tipi="hayvan",
         hedef_id=db_hayvan.id,
     )
-    sonuc = response_kaydet(db, db_hayvan, veri, son_guncelleme=gelen_son_guncelleme or simdi(), include_photo_urls=False)
+    sonuc = response_kaydet(db, db_hayvan, veri, include_photo_urls=False)
     yeni_foto_paths, _, _ = foto_referanslarini_topla(sonuc)
     yeni_paths = set(yeni_foto_paths)
     silinecek_paths = [path for path in onceki_foto_paths if path not in yeni_paths]
@@ -2999,10 +3134,15 @@ def create_tohumlama(
     kullanici: models.Kullanici = Depends(get_current_user),
 ):
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
-    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     veri = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
     yeni = normalize_tohumlama(model_verisi(tohumlama), yeni=True)
+    iz, mevcut = alt_kayit_olusturma_izi(veri.get("tohumlamalar"), yeni, kullanici)
+    if mevcut is not None:
+        return {**mevcut, "hayvan_id": db_hayvan.id, "hayvan_son_guncelleme": mevcut["_olusturma_surumu"]}
+    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     tohumlama_kurallarini_kontrol(veri, yeni)
+    surum = sonraki_surum_zamani(db_hayvan.son_guncelleme)
+    yeni.update(_olusturma_izi=iz, _olusturma_surumu=surum)
     veri.setdefault("tohumlamalar", []).append(yeni)
     eski_tohumlama_pozitif_olamaz(veri, yeni)
     tohumlama_sonucunu_isle(veri)
@@ -3010,7 +3150,7 @@ def create_tohumlama(
         db, kullanici, "tohumlama_olustur", "Tohumlama kaydı oluşturuldu.",
         ciftlik_id=veri.get("ciftlik_id"), hedef_tipi="hayvan", hedef_id=db_hayvan.id,
     )
-    hayvan_sonuc = response_kaydet(db, db_hayvan, veri, include_photo_urls=False)
+    hayvan_sonuc = response_kaydet(db, db_hayvan, veri, son_guncelleme=surum, include_photo_urls=False)
     return {**yeni, "hayvan_id": db_hayvan.id, "hayvan_son_guncelleme": hayvan_sonuc.get("son_guncelleme")}
 
 
@@ -3198,13 +3338,21 @@ def create_dogum(
 ):
     hayvan_kimlik_yazma_kilidi(db)
     db_hayvan = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
-    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     anne = db_hayvandan_payload(db_hayvan, include_photo_urls=False)
+    yeni = normalize_dogum(model_verisi(dogum), yeni=True)
+    iz, mevcut = alt_kayit_olusturma_izi(anne.get("dogumlar"), yeni, kullanici)
+    if mevcut is not None:
+        yavru_surumleri = mevcut.get("_olusturma_yavru_surumleri") or {}
+        yavrular = [
+            {**yavru, "son_guncelleme": yavru_surumleri.get(yavru.get("hayvan_id") or yavru.get("id"))}
+            for yavru in mevcut.get("yavrular") or []
+        ]
+        return {**mevcut, "yavrular": yavrular, "hayvan_son_guncelleme": mevcut["_olusturma_surumu"]}
+    alt_kayit_cakisma_kontrol(db_hayvan, beklenen_son_guncelleme)
     if not hayvan_aktif_mi(anne):
         raise HTTPException(status_code=400, detail="Pasif hayvana dogum kaydi eklenemez.")
     if anne.get("cins") in ERKEK_CINSLER or anne.get("cinsiyet") == "Erkek":
         raise HTTPException(status_code=400, detail="Erkek hayvana doğum kaydı eklenemez.")
-    yeni = normalize_dogum(model_verisi(dogum), yeni=True)
     dogum_tarihi = parse_tarih(yeni.get("tarih"), "Doğum tarihi", zorunlu=True)
     if dogum_tarihi is None:
         raise HTTPException(400, "Yeni doğum kaydı için geçerli bir tarih gereklidir.")
@@ -3222,25 +3370,15 @@ def create_dogum(
         alanlar = ["resmi_kupe_no", "ciftlik_kupe_no"]
         if not any(yavru.get(alan) for alan in alanlar):
             alanlar = ["kupe"]
-        for kupe in {yavru.get(alan) for alan in alanlar}:
+        for kupe in {kupe_eslesme_anahtari(yavru.get(alan)) for alan in alanlar}:
             if kupe:
                 yavru_kupeleri.append(kupe)
     if len(yavru_kupeleri) != len(set(yavru_kupeleri)):
         raise HTTPException(status_code=400, detail="Yavru küpe numaraları kendi içinde tekrar edemez.")
-    for kupe in yavru_kupeleri:
-        mevcut_yavru = (
-            db.query(models.Hayvan)
-            .filter(
-                models.Hayvan.ciftlik_id == anne.get("ciftlik_id"),
-                or_(
-                    models.Hayvan.resmi_kupe_no == kupe,
-                    models.Hayvan.ciftlik_kupe_no == kupe,
-                ),
-            )
-            .first()
-        )
-        if mevcut_yavru:
-            raise HTTPException(status_code=400, detail=f"{kupe} yavru küpe numarası bu çiftlikte zaten kayıtlı.")
+    if yavru_kupeleri and kupe_eslesen_idler(
+        db.query(models.Hayvan).filter_by(ciftlik_id=anne.get("ciftlik_id")), set(yavru_kupeleri), limit=1
+    ):
+        raise HTTPException(status_code=400, detail="Yavru küpe numarası bu çiftlikte zaten kayıtlı.")
 
     kaydedilen_yavrular = []
     for yavru in yeni.get("yavrular") or []:
@@ -3286,13 +3424,19 @@ def create_dogum(
         })
 
     yeni["yavrular"] = kaydedilen_yavrular
+    surum = sonraki_surum_zamani(db_hayvan.son_guncelleme)
+    yeni.update(
+        _olusturma_izi=iz,
+        _olusturma_surumu=surum,
+        _olusturma_yavru_surumleri={y["hayvan_id"]: y["son_guncelleme"] for y in kaydedilen_yavrular},
+    )
     anne.setdefault("dogumlar", []).append(yeni)
     dogum_sonrasi_durum(anne)
     audit_kaydi(
         db, kullanici, "dogum_olustur", "Doğum/laktasyon kaydı oluşturuldu.",
         ciftlik_id=anne.get("ciftlik_id"), hedef_tipi="hayvan", hedef_id=db_hayvan.id,
     )
-    hayvan_sonuc = response_kaydet(db, db_hayvan, anne, include_photo_urls=False)
+    hayvan_sonuc = response_kaydet(db, db_hayvan, anne, son_guncelleme=surum, include_photo_urls=False)
     return {**yeni, "hayvan_son_guncelleme": hayvan_sonuc.get("son_guncelleme")}
 
 
@@ -3459,7 +3603,7 @@ def dogum_senkron(
 ):
     hayvan_kimlik_yazma_kilidi(db)
     anne_db = hayvan_bul(db, hayvan_ref, kullanici, yazma=True)
-    ham = model_verisi(istek, exclude_unset=True)
+    ham = istek.model_dump(exclude_unset=True, by_alias=True)
     islem_id = hashlib.sha256(json.dumps(
         [anne_db.id, ham], sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     yavru_idler = [metin(y.id) for y in istek.yavrular]
@@ -3924,7 +4068,8 @@ def get_veri_sagligi(
     return veri_sagligi_raporu(db)
 
 
-@app.post("/api/admin/test-verilerini-sifirla", response_model=schemas.IslemSonucResponse)
+@app.post("/api/admin/test-verilerini-sifirla", response_model=schemas.IslemSonucResponse,
+          dependencies=[Depends(test_temizligi_izinli)], include_in_schema=False)
 def test_verilerini_sifirla(
     db: Session = Depends(get_db),
     admin: models.Kullanici = Depends(require_admin),
@@ -3979,7 +4124,8 @@ def test_verilerini_sifirla(
     }
 
 
-@app.post("/api/admin/canli-temizlik", response_model=schemas.IslemSonucResponse)
+@app.post("/api/admin/canli-temizlik", response_model=schemas.IslemSonucResponse,
+          dependencies=[Depends(test_temizligi_izinli)], include_in_schema=False)
 def canli_temizlik(
     varsayilan_ciftlik: bool = Query(default=True),
     islem_gecmisi: bool = Query(default=True),
@@ -4050,6 +4196,7 @@ def canli_temizlik(
 @app.get("/api/islem-gecmisi", response_model=List[schemas.IslemGecmisiResponse])
 def get_islem_gecmisi(
     limit: int = Query(default=100, ge=1, le=500),
+    skip: int = Query(default=0, ge=0, le=20000),
     ciftlik_id: Optional[str] = None,
     kullanici_adi: Optional[str] = None,
     islem_tipi: Optional[str] = None,
@@ -4089,23 +4236,22 @@ def get_islem_gecmisi(
     bitis = parse_zaman_sessiz(tarih_bitis)
     if bitis and tarih_bitis and len(tarih_bitis.strip()) <= 10:
         bitis = bitis.replace(hour=23, minute=59, second=59)
-    kayitlar = sorgu.all()
-    if baslangic or bitis:
-        filtreli = []
-        for kayit in kayitlar:
-            zaman = parse_zaman_sessiz(kayit.zaman)
-            if baslangic and (not zaman or zaman < baslangic):
-                continue
-            if bitis and (not zaman or zaman > bitis):
-                continue
-            filtreli.append(kayit)
-        kayitlar = filtreli
-    kayitlar.sort(
-        key=lambda kayit: parse_zaman_sessiz(kayit.zaman) or datetime.min,
-        reverse=True,
-    )
-    kayitlar = kayitlar[:limit]
+    zaman = islem_gecmisi_zaman_ifadesi()
+    if baslangic:
+        sorgu = sorgu.filter(zaman >= baslangic.strftime("%Y-%m-%d %H:%M:%S"))
+    if bitis:
+        sorgu = sorgu.filter(zaman <= bitis.strftime("%Y-%m-%d %H:%M:%S"))
+    baslangic_satiri = skip if isinstance(skip, int) else 0
+    kayitlar = sorgu.order_by(zaman.desc(), models.IslemGecmisi.id.desc()).offset(baslangic_satiri).limit(limit).all()
     return [islem_payload(kayit) for kayit in kayitlar]
+
+
+def islem_gecmisi_zaman_ifadesi():
+    zaman = models.IslemGecmisi.zaman
+    parca = lambda bas, uzunluk: func.substr(zaman, bas, uzunluk)
+    yerel = parca(7, 4).concat("-").concat(parca(4, 2)).concat("-").concat(parca(1, 2)).concat(parca(11, 9))
+    iso = parca(1, 10).concat(" ").concat(parca(12, 8))
+    return case((parca(3, 1) == "/", yerel), (parca(5, 1) == "-", iso), else_="")
 
 
 @app.delete("/api/islem-gecmisi", response_model=schemas.IslemSonucResponse)
@@ -4434,9 +4580,9 @@ def yedek_verisi(db: Session) -> dict:
     ]
     kullanicilar = [kullanici_payload(k) for k in db.query(models.Kullanici).order_by(models.Kullanici.kullanici_adi).all()]
     hayvanlar = [db_hayvandan_payload(h, include_photo_urls=False) for h in db.query(models.Hayvan).order_by(models.Hayvan.id).all()]
-    gecmis = sorted(db.query(models.IslemGecmisi), key=lambda k: (
-        parse_zaman_sessiz(k.zaman) or datetime.min, k.id,
-    ), reverse=True)[:500]
+    gecmis = db.query(models.IslemGecmisi).order_by(
+        islem_gecmisi_zaman_ifadesi().desc(), models.IslemGecmisi.id.desc()
+    ).limit(500).all()
     secenekler = [{k: getattr(row, k) for k in ("id", "ciftlik_id", "tur", "ad")}
                   for row in db.query(models.TohumlamaSecenegi)]
     olaylar = [olay_payload(row) for row in db.query(models.HayvanOlay)]
@@ -4462,12 +4608,18 @@ def get_yedek(db: Session = Depends(get_db), admin: models.Kullanici = Depends(r
 
 
 def ozel_yedek_yukle(bucket, anahtar, icerik):
-    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY or urllib.parse.urlsplit(SUPABASE_URL).scheme != "https":
+    bagimsiz_url = os.getenv("ALP_BACKUP_SUPABASE_URL", "").strip()
+    bagimsiz_anahtar = os.getenv("ALP_BACKUP_SUPABASE_KEY", "").strip()
+    if bool(bagimsiz_url) != bool(bagimsiz_anahtar):
+        raise HTTPException(503, "Bağımsız yedek deposunun ayarları eksik.")
+    url = supabase_base_url(bagimsiz_url) if bagimsiz_url else SUPABASE_URL
+    anahtar_degeri = bagimsiz_anahtar or SUPABASE_SERVICE_ROLE_KEY
+    if not url or not anahtar_degeri or urllib.parse.urlsplit(url).scheme != "https":
         raise HTTPException(503, "Özel yedek deposu yapılandırılmamış.")
     if not re.fullmatch(r"[a-z0-9-]{3,60}", bucket) or bucket == ALP_PHOTO_BUCKET:
         raise HTTPException(503, "Yedek için ayrı bir özel depo gereklidir.")
-    base = f"{SUPABASE_URL}/storage/v1"
-    headers = {"Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}", "apikey": SUPABASE_SERVICE_ROLE_KEY}
+    base = f"{url}/storage/v1"
+    headers = {"Authorization": f"Bearer {anahtar_degeri}", "apikey": anahtar_degeri}
 
     def depo_istegi(method, path, data=None, extra=None):
         req = urllib.request.Request(base + path, method=method, data=data, headers={**headers, **(extra or {})})
@@ -4493,6 +4645,23 @@ def ozel_yedek_yukle(bucket, anahtar, icerik):
 
 @app.post("/api/yedek/ozel")
 def ozel_yedek_al(db: Session = Depends(get_db), admin: models.Kullanici = Depends(require_admin)):
+    return ozel_yedek_kaydet(db, admin)
+
+
+@app.post("/api/yedek/zamanlanmis", include_in_schema=False)
+def zamanlanmis_yedek_al(
+    db: Session = Depends(get_db),
+    authorization: Optional[str] = Header(default=None),
+):
+    gizli = os.getenv("ALP_BACKUP_SERVICE_TOKEN", "").strip()
+    if len(gizli) < 32:
+        raise HTTPException(404, "Zamanlanmış yedekleme etkin değil.")
+    if not hmac.compare_digest((authorization or "").encode(), f"Bearer {gizli}".encode()):
+        raise HTTPException(401, "Yedekleme kimliği geçersiz.")
+    return ozel_yedek_kaydet(db, None)
+
+
+def ozel_yedek_kaydet(db, admin):
     bucket = os.getenv("ALP_BACKUP_BUCKET", "alp-private-backups").strip()
     anahtar = f"daily/{bugun_tarih():%Y-%m-%d}.json.gz"
     veri = yedek_verisi(db)

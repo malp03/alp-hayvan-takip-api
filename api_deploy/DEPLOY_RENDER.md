@@ -23,7 +23,25 @@ Render servisinde su degiskenleri ayarla:
 - `ALP_STORAGE_QUOTA_MB`: Storage kota takibi icin bilgi amacli limit. Supabase Free icin `1024`.
 - `ALP_DB_QUOTA_MB`: Database kota takibi icin bilgi amacli limit. Supabase Free icin `500`.
 
-`DATABASE_URL`, `ALP_AUTH_SECRET` ve `SUPABASE_SERVICE_ROLE_KEY` dosyaya yazilmamali ve GitHub'a gonderilmemeli.
+Render sirlarini kaynak koda yazma veya GitHub'a gonderme. Render ortam degiskenlerini servisin kendi panelinde tut.
+
+## Yerel Veritabani Yapilandirmasi
+
+Yerel gelistirmede Windows kullanici/sistem ortaminda genel bir `DATABASE_URL` tanimlama.
+`database.py` ile ayni klasorde `.env.example` dosyasindan bir `.env` olustur ve
+`DATABASE_URL` degerini sadece bu dosyada tut. Dosya Git tarafindan yok sayilir;
+GitHub'a, yedek/release paketlerine veya EXE'ye eklenmemelidir.
+
+- Oncelik: surece ozel `DATABASE_URL`, modulun yanindaki `.env`, yerel SQLite.
+- `.env` okuma mevcut calisma klasorunu veya ust klasorleri taramaz ve
+  `os.environ` icine hicbir deger yazmaz. `api_deploy` ayri calistirilacaksa
+  onun `database.py` dosyasinin yaninda ayri bir yerel `.env` gerekir.
+- Paketlenmis masaustu uygulamasi ve `ALP_SMOKE_TEST=1` testleri `.env` okumaz.
+- Render mevcut `DATABASE_URL` secret'ini kullanmaya devam eder; Windows'taki
+  degiskenin kaldirilmasi Render'i etkilemez.
+- Windows kullanici degiskenini kaldirdiktan sonra eski degeri devralmis IDE,
+  Codex, terminal ve uygulamalari kapatip yeniden ac. Acik sureclerin ortami
+  kendiliginden degismez.
 
 ## Private Fotograf Storage
 
