@@ -2,9 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Apk,
     [Parameter(Mandatory = $true)][string]$PreviousApk,
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9._-]+$')][string]$ReleaseTag,
-    [string]$AndroidSdk = $env:ANDROID_HOME,
-    [hashtable]$AbiApks = @{},
-    [switch]$Mandatory
+    [string]$AndroidSdk = $env:ANDROID_HOME
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,9 +33,6 @@ function Get-ApkInfo($path) {
         throw "APK version could not be read: $path"
     }
     $info = @{ Package = $Matches.package; Build = [long]$Matches.build; Version = $Matches.version }
-    $info.Abis = @($lines | Where-Object { $_ -like 'native-code:*' } |
-        ForEach-Object { [regex]::Matches($_, "'([^']+)'") } |
-        ForEach-Object { $_.Groups[1].Value })
     $signing = & $signer verify --print-certs $path
     if ($LASTEXITCODE -ne 0) {
         throw "APK signature could not be verified: $path. Check JAVA_HOME and apksigner. $($signing -join ' ')"
@@ -71,35 +66,10 @@ if ($current.Version -notmatch '^\d{1,9}(\.\d{1,9}){0,3}$' -or $newFile.Length -
 }
 
 $assetName = "ALP_Ziraat_Suru_Takip_Mobil_v$($current.Version)_$($current.Build).apk"
-$manifest = [ordered]@{
+[ordered]@{
     version = $current.Version
     build = $current.Build
     size = $newFile.Length
     sha256 = (Get-FileHash -LiteralPath $newFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     url = "https://github.com/malp03/alp-hayvan-takip-api/releases/download/$ReleaseTag/$assetName"
-}
-if ($Mandatory) { $manifest.mandatory = $true }
-if ($AbiApks.Count) {
-    $variants = [ordered]@{}
-    foreach ($abi in ($AbiApks.Keys | Sort-Object)) {
-        if ($abi -notin @('arm64-v8a', 'armeabi-v7a', 'x86_64')) {
-            throw "Unsupported APK ABI: $abi"
-        }
-        $file = Get-Item -LiteralPath $AbiApks[$abi]
-        $info = Get-ApkInfo $file.FullName
-        if ($info.Package -ne $current.Package -or $info.Build -ne $current.Build -or
-            $info.Version -ne $current.Version -or $info.Abis.Count -ne 1 -or $info.Abis[0] -ne $abi -or
-            ($info.Sha256Signers -join ',') -ne ($current.Sha256Signers -join ',') -or $file.Length -gt 256MB) {
-            throw "ABI APK does not match release, signing certificate, or architecture: $abi"
-        }
-        $abiName = "ALP_Ziraat_Suru_Takip_Mobil_v$($current.Version)_$($current.Build)_$abi.apk"
-        if ($file.Name -ne $abiName) { throw "Name the ABI APK $abiName before publishing." }
-        $variants[$abi] = [ordered]@{
-            size = $file.Length
-            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            url = "https://github.com/malp03/alp-hayvan-takip-api/releases/download/$ReleaseTag/$abiName"
-        }
-    }
-    $manifest.variants = $variants
-}
-$manifest | ConvertTo-Json -Compress -Depth 5
+} | ConvertTo-Json -Compress

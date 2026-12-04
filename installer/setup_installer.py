@@ -1,73 +1,22 @@
 import ctypes
-import csv
-import logging
 import os
 import shutil
-import stat
 import subprocess
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
 
 
 APP_NAME = "Alp Ziraat Sürü Takip"
 APP_EXE = "ALP_Ziraat_Suru_Takip.exe"
 APP_ICON = "alp_ziraat_pdf_dark.ico"
-LOCAL_DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-INSTALL_DIR = LOCAL_DATA / "Programs" / APP_NAME
+INSTALL_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / APP_NAME
 COPY_RETRY_SECONDS = 90
 LOCKED_WINERRORS = {5, 32}
 LEGACY_APP_NAMES = ("ALP Ziraat Hayvan Takip",)
 LEGACY_INSTALL_DIRS = (
-    LOCAL_DATA / "Programs" / "ALP Ziraat Hayvan Takip",
+    Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / "ALP Ziraat Hayvan Takip",
 )
-LOG = logging.getLogger("alp.setup")
-LOG.setLevel(logging.INFO)
-LOG.propagate = False
-
-
-def open_diagnostic_log() -> logging.FileHandler | None:
-    filename = f"kurulum-{datetime.now():%Y%m%d-%H%M%S-%f}-{os.getpid()}.log"
-    directories = (
-        LOCAL_DATA / "ALP Ziraat" / "KurulumLoglari",
-        Path(os.environ.get("TEMP") or Path.home()) / "ALP_KurulumLoglari",
-    )
-    for directory in directories:
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            handler = logging.FileHandler(directory / filename, mode="x", encoding="utf-8")
-        except OSError:
-            continue
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        return handler
-    return None
-
-
-def file_state(path: Path) -> str:
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return "missing"
-    except OSError as exc:
-        return f"unknown(winerror={getattr(exc, 'winerror', None)},errno={exc.errno})"
-    attributes = getattr(info, "st_file_attributes", 0)
-    return f"present(readonly={bool(attributes & stat.FILE_ATTRIBUTE_READONLY)},size={info.st_size})"
-
-
-def alp_process_ids() -> str:
-    tasklist = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tasklist.exe"
-    try:
-        result = subprocess.run(
-            [str(tasklist), "/FI", f"IMAGENAME eq {APP_EXE}", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, errors="replace", timeout=5,
-            check=True, creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-    pids = [row[1] for row in csv.reader(result.stdout.splitlines())
-            if len(row) >= 2 and row[0].casefold() == APP_EXE.casefold() and row[1].isdigit()]
-    return ",".join(pids) or "none"
 
 
 def resource_path(name: str) -> Path:
@@ -88,49 +37,42 @@ def is_locked_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in LOCKED_WINERRORS
 
 
-def copy_replace_with_retry(source: Path, destination: Path, timeout: int = COPY_RETRY_SECONDS) -> None:
+def stop_running_app_processes() -> None:
     try:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        LOG.error("file_failed stage=create_install_folder file=%s winerror=%s errno=%s",
-                  destination.name, getattr(exc, "winerror", None), exc.errno)
-        raise
+        subprocess.run(
+            ["taskkill", "/IM", APP_EXE, "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        time.sleep(0.8)
+    except Exception:
+        pass
+
+
+def copy_replace_with_retry(source: Path, destination: Path, timeout: int = COPY_RETRY_SECONDS) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
     temp_destination = destination.with_name(f"{destination.name}.new.{os.getpid()}")
-    LOG.info("file_start file=%s payload=%s destination=%s",
-             destination.name, file_state(source), file_state(destination))
-    deadline = time.monotonic() + timeout
-    attempt = 0
+    deadline = time.time() + timeout
+    attempted_process_stop = False
+
     while True:
-        attempt += 1
-        stage = "copy_payload"
         try:
             shutil.copy2(source, temp_destination)
-            stage = "replace_destination"
             os.replace(temp_destination, destination)
-            LOG.info("file_complete file=%s attempts=%s", destination.name, attempt)
             return
         except OSError as exc:
-            retry = is_locked_error(exc) and time.monotonic() < deadline
-            if attempt == 1 or not retry:
-                LOG.log(logging.WARNING if retry else logging.ERROR,
-                        "file_failed stage=%s file=%s attempt=%s retry=%s winerror=%s errno=%s "
-                        "destination=%s staged=%s alp_process_ids=%s",
-                        stage, destination.name, attempt, retry, getattr(exc, "winerror", None), exc.errno,
-                        file_state(destination), file_state(temp_destination),
-                        alp_process_ids() if destination.name == APP_EXE else "not_checked")
             try:
                 temp_destination.unlink(missing_ok=True)
-            except OSError as cleanup_error:
-                if attempt == 1 or not retry:
-                    LOG.warning("staged_cleanup_failed file=%s winerror=%s errno=%s",
-                                destination.name, getattr(cleanup_error, "winerror", None), cleanup_error.errno)
-            if retry:
+            except Exception:
+                pass
+            if is_locked_error(exc) and time.time() < deadline:
+                if not attempted_process_stop:
+                    stop_running_app_processes()
+                    attempted_process_stop = True
                 time.sleep(1.0)
                 continue
-            if is_locked_error(exc) and destination.name == APP_EXE:
-                detail = ("Dosya başka bir işlem tarafından kullanılıyor." if exc.winerror == 32
-                          else "Windows dosyaya erişimi engelledi.")
-                raise OSError(f"Uygulama dosyası kurulamadı (WinError {exc.winerror}). {detail}") from exc
             raise
 
 
@@ -196,17 +138,16 @@ def cleanup_legacy_install() -> None:
 def wait_for_process(pid: int, timeout: int = 45) -> None:
     if not pid:
         return
-    handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))
-    if handle:
-        try:
+    try:
+        handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(pid))
+        if handle:
             result = ctypes.windll.kernel32.WaitForSingleObject(handle, timeout * 1000)
-        finally:
             ctypes.windll.kernel32.CloseHandle(handle)
-        LOG.info("wait_for_app pid=%s result=%s", pid, result)
-        if result == 0x102:
-            raise OSError("Güncelleme bekliyor. Açık işlemlerinizi kaydedin, uygulamayı kapatın ve kurulumu yeniden başlatın.")
-    else:
-        LOG.warning("wait_for_app pid=%s result=process_handle_unavailable", pid)
+            if result == 0x102:
+                stop_running_app_processes()
+            time.sleep(0.6)
+    except Exception:
+        time.sleep(1.5)
 
 
 def install() -> None:
@@ -218,6 +159,9 @@ def install() -> None:
     if not source_exe.exists():
         raise FileNotFoundError(f"Kurulum paketi eksik: {source_exe}")
 
+    cleanup_legacy_install()
+    stop_running_app_processes()
+    INSTALL_DIR.mkdir(parents=True, exist_ok=True)
     copy_replace_with_retry(source_exe, INSTALL_DIR / APP_EXE)
     if source_icon.exists():
         copy_replace_with_retry(source_icon, INSTALL_DIR / APP_ICON)
@@ -227,10 +171,7 @@ def install() -> None:
     if uninstall_bat.exists():
         copy_replace_with_retry(uninstall_bat, INSTALL_DIR / "Kaldir.bat")
 
-    LOG.info("step=create_shortcuts")
     create_shortcuts()
-    LOG.info("step=cleanup_legacy_install")
-    cleanup_legacy_install()
 
 
 def parse_args(argv: list[str]) -> dict:
@@ -258,39 +199,17 @@ def launch_app() -> None:
 
 def main() -> int:
     args = parse_args(sys.argv[1:])
-    handler = open_diagnostic_log()
-    if handler:
-        LOG.addHandler(handler)
     try:
-        LOG.info("setup_start windows_build=%s mode=%s",
-                 sys.getwindowsversion().build, "update" if args["wait_pid"] else "manual")
-        step = "wait_for_app"
-        error_title = "Kurulum tamamlanamadı:"
-        try:
-            wait_for_process(args["wait_pid"])
-            step = "install"
-            install()
-            LOG.info("install_complete")
-            show_message(APP_NAME, f"Kurulum tamamlandı:\n{INSTALL_DIR}")
-            if args["launch"]:
-                step = "launch"
-                error_title = "Kurulum tamamlandı, ancak uygulama açılamadı:"
-                launch_app()
-        except Exception as exc:
-            reason = exc.__cause__ or exc
-            LOG.error("setup_failed step=%s error_type=%s winerror=%s errno=%s returncode=%s",
-                      step, type(reason).__name__, getattr(reason, "winerror", None),
-                      getattr(reason, "errno", None), getattr(reason, "returncode", None))
-            log_hint = (f"Destek için şu tanı dosyasını gönderin:\n{handler.baseFilename}" if handler
-                        else "Tanı dosyası yazılamadı. Bu ekranın görüntüsünü desteğe gönderin.")
-            show_message(APP_NAME, f"{error_title}\n{exc}\n\n{log_hint}", error=True)
-            return 1
-        LOG.info("setup_complete")
-        return 0
-    finally:
-        if handler:
-            LOG.removeHandler(handler)
-            handler.close()
+        wait_for_process(args["wait_pid"])
+        install()
+    except Exception as exc:
+        show_message(APP_NAME, f"Kurulum tamamlanamadi:\n{exc}", error=True)
+        return 1
+
+    show_message(APP_NAME, f"Kurulum tamamlandi:\n{INSTALL_DIR}")
+    if args["launch"]:
+        launch_app()
+    return 0
 
 
 if __name__ == "__main__":

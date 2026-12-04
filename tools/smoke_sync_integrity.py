@@ -1,6 +1,5 @@
 import copy
 import sys
-from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,30 +74,6 @@ def edits_during_sync_survive():
     assert "B" in app.hayvanlar
     assert set(app.bekleyen_senkron["upserts"]) == {"A", "B"}
     assert app.bekleyen_senkron["upserts"]["A"]["base_son_guncelleme"] == "01/06/2026 10:00:01"
-
-
-def pending_queue_cannot_change_owner():
-    app = app_fixture()
-    app.api_kullanici = {"id": "user-a", "kullanici_adi": "alpha", "ciftlik_id": "farm"}
-    app.bekleyen_senkron_upsert("A", app.hayvanlar["A"])
-    pending = copy.deepcopy(app.bekleyen_senkron)
-    assert pending["sahip"]["id"] == "user-a"
-    app.api_kullanici = {"id": "user-b", "kullanici_adi": "beta", "rol": "admin", "ciftlik_id": "farm"}
-    app.api_hayvan_kayit_gonder = lambda *a: (_ for _ in ()).throw(AssertionError("wrong account sent data"))
-    assert not app.bekleyen_senkron_gonder(sessiz=True)
-    assert app.bekleyen_senkron == pending
-    assert app.bekleyen_senkronu_hayvanlara_yansit({}) == {}
-
-
-def dashboard_counts_due_insemination_without_manual_date():
-    app = app_fixture()
-    app.hayvanlar["A"]["tohumlamalar"] = [{
-        "id": "pending", "gebe_mi": None, "kontrol_tarihi": None,
-        "tarih": (date.today() - timedelta(days=25)).strftime("%d/%m/%Y"),
-    }]
-    overview = app.dashboard_ozeti_hesapla()
-    assert overview["bekleyen_kontrol"] == 1
-    assert overview["kritik"] == 1
 
 
 def stale_snapshot_cannot_delete_new_insemination():
@@ -212,8 +187,6 @@ def expected_error_helper_rejects_unexpected_success():
 def main():
     rejected_write_is_not_offline_success()
     edits_during_sync_survive()
-    pending_queue_cannot_change_owner()
-    dashboard_counts_due_insemination_without_manual_date()
     stale_snapshot_cannot_delete_new_insemination()
     history_is_scoped_to_current_farm()
     review_does_not_block_other_changes()

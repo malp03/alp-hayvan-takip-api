@@ -206,7 +206,7 @@ def oturum_401_yenileme_testi():
 
 def stale_update_kuyruk_testi():
     app, _ = app_hazirla()
-    app.api_kullanici = {"id": "sync-admin", "rol": "admin"}
+    app.api_kullanici = {"rol": "admin"}
     app.hayvanlar = {
         "A": {
             "id": "A",
@@ -216,7 +216,6 @@ def stale_update_kuyruk_testi():
         }
     }
     app.bekleyen_senkron = {
-        "sahip": {"id": "sync-admin"},
         "upserts": {
             "A": {
                 "id": "A",

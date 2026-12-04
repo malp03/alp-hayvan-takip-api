@@ -92,11 +92,10 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
 
-def ensure_sqlite_schema(bind=None):
-    bind = bind if bind is not None else engine
-    if bind.dialect.name != "sqlite":
+def ensure_sqlite_schema():
+    if not SQLALCHEMY_DATABASE_URL.startswith("sqlite"):
         return
-    with bind.begin() as connection:
+    with engine.begin() as connection:
         def table_exists(table):
             return bool(connection.exec_driver_sql(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
@@ -148,7 +147,6 @@ def ensure_postgres_security():
         "uyarilar",
         "islem_gecmisi",
         "hayvan_silme_kayitlari",
-        "giris_deneme_pencereleri",
         "tohumlama_secenekleri",
         "hayvan_olaylari",
         "sut_kayitlari",

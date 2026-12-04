@@ -15,7 +15,6 @@ def prepare_appdata():
     for key in LIVE_ENV_KEYS:
         os.environ.pop(key, None)
     os.environ["APPDATA"] = tmp
-    os.environ["ALP_SMOKE_TEST"] = "1"
     os.environ["ALP_SKIP_UPDATE_CHECK"] = "1"
     cfg_dir = Path(tmp) / "ALP Ziraat" / "HayvanTakip"
     cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -28,7 +27,6 @@ def prepare_appdata():
             {
                 "CACHE1": {
                     "id": "CACHE1",
-                    "ciftlik_id": "farm1",
                     "kupe_no": "CACHE1",
                     "ciftlik_kupe_no": "CACHE1",
                     "dogum_tarihi": "01/01/2024",
@@ -36,12 +34,7 @@ def prepare_appdata():
                     "tohumlamalar": [],
                     "dogumlar": [],
                     "asi_prosedurler": [],
-                },
-                "OTHER-FARM": {
-                    "id": "OTHER-FARM", "ciftlik_id": "farm2",
-                    "resmi_kupe_no": "FOREIGN", "cins": "Düve",
-                },
-                "INVALID-ENTRY": None,
+                }
             },
             ensure_ascii=False,
         ),

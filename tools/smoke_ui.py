@@ -544,22 +544,6 @@ def main():
         assert created["foto_data"] == SAMPLE_PHOTOS[0]
         assert getattr(app, "yeni_hayvan_foto_datas", []) == []
 
-        for save in (False, True):
-            app.hayvan_duzenle_penceresi(created_id)
-            edit = next(w for w in app.root.winfo_children()
-                        if isinstance(w, tk.Toplevel) and w.title().startswith("Kayıt Düzenle"))
-            actions = {
-                w.itemcget(w.text_item, "text"): w.command
-                for w in widgets_by_class(edit, tk.Canvas) if hasattr(w, "text_item") and hasattr(w, "command")
-            }
-            actions["Tümünü Kaldır"]()
-            assert app.hayvan_fotograflari(app.hayvanlar[created_id]) == SAMPLE_PHOTOS
-            if save:
-                actions["GENEL BİLGİLERİ KAYDET"]()
-                assert not app.hayvan_fotograflari(app.hayvanlar[created_id])
-            edit.destroy()
-        app.hayvan_fotograflari_ata(app.hayvanlar[created_id], SAMPLE_PHOTOS)
-
         for arama in ("TR987654321", "CF99123456", "123456", "TR 9876", "TR 76543"):
             app.filtre_combo.set("Aktif")
             app.arama_entry.delete(0, tk.END)

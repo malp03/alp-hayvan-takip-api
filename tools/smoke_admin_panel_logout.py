@@ -17,7 +17,6 @@ def prepare_appdata(base_url, device_token, kullanici):
     for key in LIVE_ENV_KEYS:
         os.environ.pop(key, None)
     os.environ["APPDATA"] = tmp
-    os.environ["ALP_SMOKE_TEST"] = "1"
     os.environ["ALP_SKIP_UPDATE_CHECK"] = "1"
     cfg_dir = Path(tmp) / "ALP Ziraat" / "HayvanTakip"
     cfg_dir.mkdir(parents=True, exist_ok=True)
