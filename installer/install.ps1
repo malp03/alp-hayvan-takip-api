@@ -12,11 +12,19 @@ $iconName = "alp_ziraat_pdf_dark.ico"
 $sourceExe = Join-Path $PSScriptRoot $exeName
 $sourceIcon = Join-Path $PSScriptRoot $iconName
 
-function Stop-RunningApp {
-    try {
-        & taskkill /IM $exeName /T /F 2>$null | Out-Null
-        Start-Sleep -Milliseconds 800
-    } catch {
+function Wait-RunningApp {
+    param([int]$TimeoutSeconds = 90)
+
+    $processName = [IO.Path]::GetFileNameWithoutExtension($exeName)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    if (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
+        Write-Host "Kurulum icin islemlerinizi kaydedip ALP Ziraat'i kapatin."
+    }
+    while (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
+        if ((Get-Date) -ge $deadline) {
+            throw "Uygulama hala acik. Kurulum dosyalari degistirilmedi."
+        }
+        Start-Sleep -Seconds 1
     }
 }
 
@@ -29,7 +37,6 @@ function Copy-WithRetry {
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $tempDestination = "$Destination.new.$PID"
-    $stoppedProcess = $false
 
     while ($true) {
         try {
@@ -39,10 +46,6 @@ function Copy-WithRetry {
         } catch {
             Remove-Item -LiteralPath $tempDestination -Force -ErrorAction SilentlyContinue
             if ((Get-Date) -lt $deadline) {
-                if (-not $stoppedProcess) {
-                    Stop-RunningApp
-                    $stoppedProcess = $true
-                }
                 Start-Sleep -Seconds 1
                 continue
             }
@@ -54,6 +57,7 @@ function Copy-WithRetry {
 if (!(Test-Path $sourceExe)) {
     throw "Kurulum dosyasi bulunamadi: $sourceExe"
 }
+Wait-RunningApp
 
 $startDir = Join-Path ([Environment]::GetFolderPath("Programs")) "ALP Ziraat"
 foreach ($oldName in $legacyAppNames) {
@@ -67,7 +71,6 @@ foreach ($oldDir in $legacyInstallDirs) {
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Stop-RunningApp
 Copy-WithRetry -Source $sourceExe -Destination (Join-Path $InstallDir $exeName)
 if (Test-Path $sourceIcon) {
     Copy-WithRetry -Source $sourceIcon -Destination (Join-Path $InstallDir $iconName)

@@ -1,9 +1,11 @@
 import json
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from smoke_api import expect_http_error, request
 from smoke_client_policy import start_api
@@ -22,13 +24,37 @@ def check_guarded_routes_and_limits():
         expect_http_error(url, "POST", "/api/auth/login", 413, {
             "kullanici_adi": "qa", "sifre": "x" * (17 * 1024),
         })
-        for _ in range(10):
-            expect_http_error(url, "POST", "/api/auth/login", 401, {
-                "kullanici_adi": "local-only-qa-user", "sifre": "invalid",
-            })
-        expect_http_error(url, "POST", "/api/auth/login", 429, {
-            "kullanici_adi": "local-only-qa-user", "sifre": "invalid",
-        })
+
+
+def check_genuine_login_with_exhausted_account_counter():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    import api
+
+    engine = create_engine("sqlite://")
+    try:
+        api.models.Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            name = "isolated-login-fixture"
+            secret = "OnlyForLocalSmokePass1234"
+            db.add(api.models.Kullanici(kullanici_adi=name, sifre_hash=api.sifre_hashle(secret)))
+            key = api.hashlib.sha256(f"account:{name}".encode()).hexdigest()
+            counter = api.models.GirisDenemePenceresi(anahtar=key, pencere=int(time.time()) // 300, adet=10)
+            db.add(counter)
+            db.commit()
+            request_stub = SimpleNamespace(client=SimpleNamespace(host="login-fixture"))
+            with patch.object(api.time, "time", return_value=counter.pencere * 300 + 1):
+                try:
+                    api.login(api.schemas.LoginRequest(kullanici_adi=name, sifre="bad"), request_stub, db)
+                except api.HTTPException as error:
+                    assert error.status_code == 429
+                else:
+                    raise AssertionError("Account failure limit was not enforced")
+                login = api.login(api.schemas.LoginRequest(kullanici_adi=name, sifre=secret), request_stub, db)
+                assert login["access_token"]
+                assert counter.adet == 11
+    finally:
+        engine.dispose()
 
 
 def check_animal_validation():
@@ -93,6 +119,28 @@ def check_backup_protocol_and_abi_selection():
         assert split["update"]["size"] == 300 and universal["update"]["size"] == 800
 
 
+def check_optional_manifest_legacy_clients():
+    package = "ALP_Ziraat_Suru_Takip_Mobil_v1.0.14_15"
+    url = f"https://github.com/malp03/alp-hayvan-takip-api/releases/download/v2.6.1/{package}"
+    manifest = {
+        "version": "1.0.14", "build": 15, "size": 900, "sha256": "a" * 64,
+        "url": url + ".apk", "mandatory": False, "min_optional_client_build": 13,
+        "variants": {"arm64-v8a": {"size": 300, "sha256": "b" * 64, "url": url + "_arm64-v8a.apk"}},
+    }
+    with start_api({"ALP_ANDROID_UPDATE": json.dumps(manifest)}) as base:
+        for platform, build, visible in (("", "", False), ("android", "12", False),
+                                         ("android", "13", True), ("android", "14", True),
+                                         ("windows", "15", False)):
+            headers = {"X-ALP-Platform": platform, "X-ALP-Version": build}
+            req = urllib.request.Request(base + "/api/android-update?abi=arm64-v8a", headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as response:
+                update = json.load(response)["update"]
+            if visible:
+                assert update["build"] == 15 and update["mandatory"] is False and update["size"] == 300
+            else:
+                assert update is None
+
+
 def check_desktop_undo_scope():
     from database import engine
     from smoke_sync_integrity import app_fixture
@@ -133,8 +181,10 @@ def check_photo_limit_before_decode():
 
 if __name__ == "__main__":
     check_guarded_routes_and_limits()
+    check_genuine_login_with_exhausted_account_counter()
     check_animal_validation()
     check_backup_protocol_and_abi_selection()
+    check_optional_manifest_legacy_clients()
     check_desktop_undo_scope()
     check_photo_limit_before_decode()
     print("Safety control regressions passed.")

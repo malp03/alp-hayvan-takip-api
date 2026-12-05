@@ -113,17 +113,16 @@ def assert_farm_record_views(app):
     milk_requests = []
     saved_milk = []
 
+    def push_milk(method, path, *, payload=None, **_):
+        assert method == "POST" and path == "/api/ciftlikler/smoke-farm/sut-kayitlari"
+        assert payload == {"tarih": date.today().isoformat(), "litre": "70.125", "sagmal_sayisi": 4}
+        saved_milk.append({
+            "id": "new-milk", "tarih": date.today().isoformat(), "litre": 70.125,
+            "sagmal_sayisi": 4, "verim": 17.53125, "sapma_yuzde": None, "uyari": False,
+        })
+        return saved_milk[-1]
+
     def milk_request(_parent, method, path, done, **options):
-        if method == "POST":
-            assert path == "/api/ciftlikler/smoke-farm/sut-kayitlari"
-            assert options["veri"] == {
-                "tarih": date.today().isoformat(), "litre": "70.125", "sagmal_sayisi": None,
-            }
-            saved_milk.append({
-                "id": "new-milk", "tarih": date.today().isoformat(), "litre": 70.125,
-                "sagmal_sayisi": 4, "verim": 17.53125, "sapma_yuzde": None, "uyari": False,
-            })
-            return done(saved_milk[-1])
         if path == f"/api/ciftlikler/smoke-farm/sut-kayitlari/isletme-raporu?ay={month_now:%Y-%m}":
             assert method == "GET"
             return done({
@@ -152,9 +151,11 @@ def assert_farm_record_views(app):
                    "sagmal_sayisi": 4, "verim": 20, "sapma_yuzde": -10, "uyari": True},
               ] if has_rows else saved_milk})
 
-    token = app.api_token
+    token, user, url = app.api_token, app.api_kullanici, app.api_url
     try:
         app.api_token = "ui-smoke-token"
+        app.api_url = "http://fixture.test"
+        app.api_kullanici = {"id": "ui-milk-user", "rol": "ciftlik", "ciftlik_id": "smoke-farm"}
         app.ek_kayit_ciftlik_id = lambda: "smoke-farm"
         app.ek_kayit_istegi = milk_request
         tab = next(t for t in app.notebook.tabs() if app.notebook.tab(t, "text") == "Süt Kayıtları")
@@ -185,13 +186,23 @@ def assert_farm_record_views(app):
             send(dialog, {"tarih": fields[0][2], "litre": "70,125", "sagmal_sayisi": ""},
                  lambda error: (_ for _ in ()).throw(AssertionError(error)))
 
+        app.api_token = None
         with patch.object(app, "_ek_kayit_formu", side_effect=submit):
             add = next(w for w in widgets_by_class(page, tk.Canvas)
                        if hasattr(w, "text_item") and w.itemcget(w.text_item, "text") == "Süt Kaydı Ekle")
             add.command()
         app.root.update()
         assert selector.get() == month_now.strftime("%m/%Y")
-        assert table.selection() == ("new-milk",)
+        pending, = table.selection()
+        assert pending.startswith("sut-yerel-") and "Senkron bekliyor" in table.item(pending, "values")[-1]
+        assert not saved_milk
+        app.api_token = "ui-smoke-token"
+        with patch.object(app, "api_istek", side_effect=push_milk):
+            assert app.sut_kuyrugunu_gonder()
+        refresh = next(w for w in widgets_by_class(page, tk.Canvas)
+                       if hasattr(w, "text_item") and w.itemcget(w.text_item, "text") == "Yenile")
+        refresh.command()
+        assert not table.exists(pending)
         assert table.item("new-milk", "values")[:2] == (date.today().strftime("%d/%m/%Y"), "70,125")
 
         from openpyxl import load_workbook
@@ -219,6 +230,8 @@ def assert_farm_record_views(app):
         assert all(p.read_bytes().startswith(b"%PDF-") for p in (files[1], files[3]))
     finally:
         app.api_token = token
+        app.api_kullanici = user
+        app.api_url = url
         del app.ek_kayit_ciftlik_id
         del app.ek_kayit_istegi
 

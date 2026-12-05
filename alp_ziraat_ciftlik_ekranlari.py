@@ -1,4 +1,9 @@
+import json
+import os
+import re
 import threading
+from decimal import Decimal
+from uuid import uuid4
 import tkinter as tk
 from urllib.parse import urlencode
 from datetime import date, datetime
@@ -8,6 +13,121 @@ from alp_ziraat_export import export_rows_to_excel, export_rows_to_pdf
 
 
 class CiftlikEkEkranlari:
+    _sut_dosya_kilidi = threading.RLock()
+    _sut_gonderme_kilidi = threading.Lock()
+
+    def sut_kuyruk_kapsami(self):
+        hesap = (getattr(self, "api_kullanici", None) or {}).get("id")
+        sunucu = (getattr(self, "api_url", None) or "").rstrip("/")
+        return [sunucu, str(hesap)] if sunucu and hesap else None
+
+    def _sut_kuyruk_dosyasi(self):
+        return os.path.join(self.data_dir, "bekleyen_sut_kayitlari.json")
+
+    def _sut_kuyrugu_oku(self):
+        try:
+            with open(self._sut_kuyruk_dosyasi(), encoding="utf-8") as dosya:
+                kayitlar = json.load(dosya)
+        except FileNotFoundError:
+            return []
+        if not isinstance(kayitlar, list) or not all(isinstance(k, dict) for k in kayitlar):
+            raise ValueError("Süt kuyruğu okunamadı; mevcut dosya korunuyor.")
+        return kayitlar
+
+    def _sut_kuyrugu_yaz(self, kayitlar):
+        return self.json_dosyasi_kaydet(self._sut_kuyruk_dosyasi(), kayitlar,
+                                      "bekleyen_sut", "Süt Kuyruğu", yedekle=False)
+
+    def sut_bekleyen_kayitlar(self, ciftlik):
+        kapsam = self.sut_kuyruk_kapsami()
+        if not kapsam or not ciftlik or str(ciftlik) != str(self.ek_kayit_ciftlik_id()):
+            return []
+        with self._sut_dosya_kilidi:
+            return [k for k in self._sut_kuyrugu_oku()
+                    if k.get("kapsam") == kapsam and k.get("ciftlik") == str(ciftlik)]
+
+    def sut_kuyruguna_ekle(self, ciftlik, veri):
+        kapsam = self.sut_kuyruk_kapsami()
+        if not kapsam or not ciftlik or str(ciftlik) != str(self.ek_kayit_ciftlik_id()):
+            raise ValueError("Süt kaydı için bir çiftlik seçin.")
+        tarih = date.fromisoformat(veri["tarih"])
+        litre = veri["litre"]
+        sagmal = veri["sagmal_sayisi"]
+        if tarih > date.today() or not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,3})?", litre):
+            raise ValueError("Tarihi ve litreyi kontrol edin (en fazla üç ondalık basamak).")
+        if type(sagmal) is not int or not 0 <= sagmal <= 1_000_000:
+            raise ValueError("Bu gün için sağmal sayısını girin.")
+        kayit = {**veri, "id": "sut-yerel-" + uuid4().hex, "kapsam": kapsam, "ciftlik": str(ciftlik)}
+        with self._sut_dosya_kilidi:
+            tumu = self._sut_kuyrugu_oku()
+            if any(k["tarih"] == veri["tarih"] for k in self.sut_bekleyen_kayitlar(ciftlik)):
+                raise ValueError("Bu tarih için cihazda zaten bekleyen bir süt kaydı var.")
+            if not self._sut_kuyrugu_yaz([*tumu, kayit]):
+                raise OSError("Süt kaydı cihaza yazılamadı.")
+        return kayit
+
+    def sut_bekleyen_kaydi_sil(self, ciftlik, kimlik):
+        if not self._sut_gonderme_kilidi.acquire(blocking=False):
+            return False
+        try:
+            with self._sut_dosya_kilidi:
+                if not any(k["id"] == kimlik for k in self.sut_bekleyen_kayitlar(ciftlik)):
+                    return False
+                return self._sut_kuyrugu_yaz([k for k in self._sut_kuyrugu_oku() if k["id"] != kimlik])
+        finally:
+            self._sut_gonderme_kilidi.release()
+
+    def sut_kuyrugunu_gonder(self):
+        kapsam = self.sut_kuyruk_kapsami()
+        if not kapsam or not getattr(self, "api_token", None) or not self._sut_gonderme_kilidi.acquire(blocking=False):
+            return False
+        degisti = False
+        try:
+            with self._sut_dosya_kilidi:
+                bekleyen = [k for k in self._sut_kuyrugu_oku()
+                            if k.get("kapsam") == kapsam and not k.get("hata")]
+            for kayit in bekleyen:
+                if self.sut_kuyruk_kapsami() != kapsam or not getattr(self, "api_token", None):
+                    break
+                ciftlik = kayit["ciftlik"]
+                kullanici = self.api_kullanici
+                if not self.admin_mi() and str(kullanici.get("ciftlik_id")) != ciftlik:
+                    continue
+                sorun = None
+                yol = f"/api/ciftlikler/{self.api_ref(ciftlik)}/sut-kayitlari"
+                try:
+                    self.api_istek("POST", yol,
+                                   payload={a: kayit[a] for a in ("tarih", "litre", "sagmal_sayisi")},
+                                   timeout=8, oturum_yenile=False)
+                except Exception as hata:
+                    kod = getattr(hata, "status", None)
+                    if kod not in {400, 403, 404, 409, 422}:
+                        break
+                    sorun = ("Merkezde bu güne ait kayıt var; yerel kayıt gönderilmedi."
+                             if kod == 409 else f"Merkez kaydı kabul etmedi (API {kod}).")
+                    if kod == 409:
+                        try:
+                            if self.sut_kuyruk_kapsami() != kapsam:
+                                break
+                            merkez = self.api_istek("GET", f"{yol}?ay={kayit['tarih'][:7]}",
+                                                   timeout=8, oturum_yenile=False)
+                        except Exception:
+                            break
+                        if any(k["tarih"] == kayit["tarih"] and
+                               k["sagmal_sayisi"] == kayit["sagmal_sayisi"] and
+                               Decimal(str(k["litre"])) == Decimal(kayit["litre"])
+                               for k in merkez["kayitlar"]):
+                            sorun = None
+                with self._sut_dosya_kilidi:
+                    tumu = [k if k["id"] != kayit["id"] else {**k, "hata": sorun}
+                            for k in self._sut_kuyrugu_oku() if sorun or k["id"] != kayit["id"]]
+                    if not self._sut_kuyrugu_yaz(tumu):
+                        break
+                    degisti = True
+        finally:
+            self._sut_gonderme_kilidi.release()
+        return degisti
+
     def ek_kayit_ciftlik_id(self):
         kullanici = getattr(self, "api_kullanici", None) or {}
         return self.admin_aktif_ciftlik_id if self.admin_mi() else kullanici.get("ciftlik_id")
@@ -447,7 +567,13 @@ class CiftlikEkEkranlari:
             if veri.get("ay"):
                 ay = date.fromisoformat(f"{veri['ay']}-01")
             yuklenen_ciftlik = ciftlik
-            aylar = {ay.strftime("%Y-%m"), date.today().strftime("%Y-%m"), *veri.get("kayitli_aylar", [])}
+            try:
+                bekleyen = self.sut_bekleyen_kayitlar(ciftlik)
+            except (ValueError, OSError) as hata:
+                bekleyen = []
+                veri = {**veri, "yerel_hata": str(hata)}
+            aylar = {ay.strftime("%Y-%m"), date.today().strftime("%Y-%m"), *veri.get("kayitli_aylar", []),
+                     *(k["tarih"][:7] for k in bekleyen)}
             ay_secici.configure(values=[
                 date.fromisoformat(f"{kayitli_ay}-01").strftime("%m/%Y")
                 for kayitli_ay in sorted(aylar, reverse=True)
@@ -457,15 +583,26 @@ class CiftlikEkEkranlari:
             durum.update(veri)
             tablo.delete(*tablo.get_children())
             kayitlar.clear()
-            ozet.configure(text=f"{len(veri['kayitlar'])} günlük kayıt   |   Bugünkü sağmal: {veri['guncel_sagmal_sayisi']}   |   "
-                                f"Aylık toplam: {self._ek_sayi(veri['toplam_litre'])} L   |   "
-                                f"Aylık verim: {self._ek_sayi(veri['ortalama_verim'])} L/inek")
+            ozet.configure(text=veri.get("yerel_hata") or
+                            ("Merkez kayıtları yüklenemedi. Cihazdaki bekleyen kayıtlar gösteriliyor."
+                             if veri.get("yerel") else
+                             f"{len(veri['kayitlar'])} günlük kayıt   |   Bugünkü sağmal: {veri['guncel_sagmal_sayisi']}   |   "
+                             f"Aylık toplam: {self._ek_sayi(veri['toplam_litre'])} L   |   "
+                             f"Aylık verim: {self._ek_sayi(veri['ortalama_verim'])} L/inek"))
             for k in veri["kayitlar"]:
                 kayitlar[k["id"]] = k
                 tablo.insert("", "end", iid=k["id"], tags=("sapma",) if k["uyari"] else (), values=(
                     self._ek_tarih(k["tarih"]), litre_metni(k["litre"]), k["sagmal_sayisi"],
                     self._ek_sayi(k["verim"]), self._ek_sayi(k["sapma_yuzde"]) + "%" if k["sapma_yuzde"] is not None else "-",
                     "Sürü sağlık ve sağım kontrollerini yapın" if k["uyari"] else "-",
+                ))
+            for k in bekleyen:
+                if not k["tarih"].startswith(ay.strftime("%Y-%m")):
+                    continue
+                kayitlar[k["id"]] = {**k, "yerel": True}
+                tablo.insert("", "end", iid=k["id"], tags=("sapma",) if k.get("hata") else (), values=(
+                    self._ek_tarih(k["tarih"]), k["litre"], k["sagmal_sayisi"], "-", "-",
+                    k.get("hata") or "Cihazda kayıtlı · Senkron bekliyor",
                 ))
             if secilecek in kayitlar:
                 tablo.selection_set(secilecek)
@@ -481,20 +618,20 @@ class CiftlikEkEkranlari:
             kayitlar.clear()
             tablo.delete(*tablo.get_children())
             durum.clear()
-            if not ciftlik or not getattr(self, "api_token", None):
-                ozet.configure(text="Süt kayıtları için çevrimiçi giriş yapın ve bir çiftlik seçin.")
+            if not ciftlik or not self.sut_kuyruk_kapsami():
+                ozet.configure(text="Süt kayıtları için bir çiftlik seçin.")
                 return
             yol = f"/api/ciftlikler/{self.api_ref(ciftlik)}/sut-kayitlari"
             sorgu = {"ay": f"{ay:%Y-%m}"}
-            if ilk_acilis and yuklenen_ciftlik != ciftlik:
-                sorgu["son_kayit_ayina_gec"] = "true"
             secilecek = (yeni_kayit or {}).get("id")
-            onay = (f"{self._ek_tarih(yeni_kayit['tarih'])} · {yeni_kayit['litre']} L kaydedildi. "
-                    if yeni_kayit else "")
-            ozet.configure(text=f"{onay}Süt kayıtları yükleniyor…")
+            if ilk_acilis and yuklenen_ciftlik != ciftlik and not secilecek:
+                sorgu["son_kayit_ayina_gec"] = "true"
+            doldur({"bugun": date.today().isoformat(), "kayitlar": [], "yerel": True}, ciftlik, secilecek)
+            if not getattr(self, "api_token", None):
+                return
             self.ek_kayit_istegi(kart, "GET", f"{yol}?{urlencode(sorgu)}",
                                  lambda veri: no == istek_no and doldur(veri, ciftlik, secilecek),
-                                 hata=lambda mesaj: no == istek_no and ozet.configure(text=f"{onay}{mesaj}"))
+                                 hata=lambda _: None)
 
         def ay_secildi(_event):
             nonlocal ay
@@ -513,7 +650,8 @@ class CiftlikEkEkranlari:
             return kayitlar.get(secim[0]) if secim else None
 
         def sut_raporu_al(format_adi):
-            if yuklenen_ciftlik != self.ek_kayit_ciftlik_id() or not kayitlar:
+            merkez_kayitlari = durum.get("kayitlar", [])
+            if yuklenen_ciftlik != self.ek_kayit_ciftlik_id() or not merkez_kayitlari:
                 return messagebox.showinfo("Süt Raporu", "Bu ay için raporlanacak süt kaydı yok.", parent=self.root)
             donem = ay.strftime("%m/%Y")
             metadata = self.export_metadata_olustur("Aylık süt üretimi") + [
@@ -523,7 +661,7 @@ class CiftlikEkEkranlari:
             ]
             excel = format_adi == "xlsx"
             satirlar = []
-            for kayit in sorted(kayitlar.values(), key=lambda k: k["tarih"]):
+            for kayit in sorted(merkez_kayitlari, key=lambda k: k["tarih"]):
                 gun = date.fromisoformat(kayit["tarih"])
                 satirlar.append([
                     gun if excel else gun.strftime("%d/%m/%Y"),
@@ -599,18 +737,26 @@ class CiftlikEkEkranlari:
         def form(kayit=None):
             if not yol or not durum:
                 return
+            if kayit and (kayit.get("yerel") or not getattr(self, "api_token", None)):
+                return messagebox.showinfo("Süt Kaydı", "Bekleyen kayıt düzenlenemez. Gerekirse yerel kaydı silip yeniden ekleyin.", parent=self.root)
+            ciftlik = self.ek_kayit_ciftlik_id()
+            kapsam = self.sut_kuyruk_kapsami()
             k = kayit or {}
             bugun = date.fromisoformat(durum["bugun"])
+            guncel_sagmal = durum.get("guncel_sagmal_sayisi")
             tarih = k.get("tarih") or bugun.isoformat()
             alanlar = [
                 ("litre", "Günlük toplam süt (litre)", str(k.get("litre", ""))),
-                ("sagmal_sayisi", f"Sağmal sayısı (bugün boşsa otomatik: {durum['guncel_sagmal_sayisi']})",
+                ("sagmal_sayisi", f"Sağmal sayısı (bugün boşsa: {guncel_sagmal})" if guncel_sagmal is not None else "Sağmal sayısı",
                  str(k.get("sagmal_sayisi", ""))),
             ]
             if not kayit:
                 alanlar.insert(0, ("tarih", "Tarih (GG/AA/YYYY)", self._ek_tarih(tarih)))
 
             def gonder(dialog, veri, hata):
+                nonlocal ay
+                if ciftlik != self.ek_kayit_ciftlik_id() or kapsam != self.sut_kuyruk_kapsami():
+                    return hata("Oturum veya seçili çiftlik değişti.")
                 try:
                     veri["litre"] = veri["litre"].replace(",", ".")
                     veri["sagmal_sayisi"] = int(veri["sagmal_sayisi"]) if veri["sagmal_sayisi"] else None
@@ -618,6 +764,29 @@ class CiftlikEkEkranlari:
                         veri["tarih"] = datetime.strptime(veri["tarih"], "%d/%m/%Y").date().isoformat()
                 except ValueError:
                     return hata("Tarihi ve sağmal sayısını kontrol edin.")
+                if not kayit:
+                    if any(k["tarih"] == veri["tarih"] for k in durum.get("kayitlar", [])):
+                        return hata("Bu günün merkezde kaydı var. Değişiklik için listeden Düzenle'yi seçin.")
+                    if veri["sagmal_sayisi"] is None and veri["tarih"] == bugun.isoformat():
+                        veri["sagmal_sayisi"] = guncel_sagmal
+                    try:
+                        bekleyen = self.sut_kuyruguna_ekle(ciftlik, veri)
+                    except (ValueError, OSError) as sorun:
+                        return hata(str(sorun))
+                    dialog.destroy()
+                    ay = date.fromisoformat(veri["tarih"]).replace(day=1)
+                    yenile(yeni_kayit=bekleyen)
+                    def gonder_ve_yenile():
+                        try:
+                            if self.sut_kuyrugunu_gonder():
+                                self.ui_threadinde_calistir(
+                                    lambda: kart.winfo_exists() and kapsam == self.sut_kuyruk_kapsami() and yenile()
+                                )
+                        except (ValueError, OSError) as sorun:
+                            self.hata_gunlugu_yaz("Süt kuyruğu", sorun)
+                    if getattr(self, "api_token", None):
+                        threading.Thread(target=gonder_ve_yenile, daemon=True, name="alp-sut-senkron").start()
+                    return
                 def kaydedildi(sonuc):
                     nonlocal ay
                     ay = date.fromisoformat(sonuc["tarih"]).replace(day=1)
@@ -627,13 +796,27 @@ class CiftlikEkEkranlari:
 
             self._ek_kayit_formu(self.root, f"Süt Kaydı{(' - ' + self._ek_tarih(tarih)) if kayit else ''}", alanlar, gonder)
 
+        def sil():
+            k = secili()
+            if not k or not yol:
+                return
+            if not k.get("yerel"):
+                return self._ek_kayit_sil(kart, yol, k, yenile)
+            if messagebox.askyesno("Yerel Süt Kaydı", "Yalnız bu cihazdaki bekleyen kayıt silinsin mi?", parent=self.root):
+                try:
+                    if self.sut_bekleyen_kaydi_sil(self.ek_kayit_ciftlik_id(), k["id"]):
+                        return yenile()
+                    messagebox.showinfo("Süt Kaydı", "Kayıt senkronlanıyor veya artık beklemiyor. Listeyi yenileyin.", parent=self.root)
+                except (ValueError, OSError) as sorun:
+                    messagebox.showerror("Süt Kaydı", str(sorun), parent=self.root)
+
         self.modern_buton(bar, "‹", lambda: ay_degistir(-1), small=True).pack(side="left")
         ay_secici.pack(side="left", padx=10)
         ay_secici.bind("<<ComboboxSelected>>", ay_secildi)
         self.modern_buton(bar, "›", lambda: ay_degistir(1), small=True).pack(side="left")
         for ad, komut, stil in [
             ("Süt Kaydı Ekle", form, "primary"), ("Düzenle", lambda: secili() and form(secili()), "default"),
-            ("Sil", lambda: yol and secili() and self._ek_kayit_sil(kart, yol, secili(), yenile), "danger"),
+            ("Sil", sil, "danger"),
             ("Yenile", yenile, "default"),
         ]:
             self.modern_buton(bar, ad, komut, purpose=stil, small=True).pack(side="left", padx=(8, 0))
@@ -652,5 +835,8 @@ class CiftlikEkEkranlari:
 
         rapor_buton = self.modern_buton(bar, "Rapor Al", rapor_menu_ac, purpose="success", small=True)
         rapor_buton.pack(side="left", padx=(8, 0))
+        self._sut_ekrani_yenile = lambda: (
+            sayfa.winfo_exists() and self.notebook.select() == str(sayfa) and yenile()
+        )
         self.notebook.bind("<<NotebookTabChanged>>",
                            lambda _: self.notebook.select() == str(sayfa) and yenile(ilk_acilis=True), add="+")

@@ -1,5 +1,6 @@
 import copy
 import sys
+from tempfile import TemporaryDirectory
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -88,6 +89,91 @@ def pending_queue_cannot_change_owner():
     assert not app.bekleyen_senkron_gonder(sessiz=True)
     assert app.bekleyen_senkron == pending
     assert app.bekleyen_senkronu_hayvanlara_yansit({}) == {}
+
+
+def legacy_queue_is_preserved_and_unblocks_new_writes():
+    with TemporaryDirectory() as folder:
+        app = app_fixture()
+        app.pending_sync_file = str(Path(folder) / "bekleyen_senkron.json")
+        app.backup_dir = str(Path(folder) / "backups")
+        Path(app.backup_dir).mkdir()
+        app.api_kullanici = {"id": "user", "rol": "ciftlik", "ciftlik_id": "farm-a"}
+        app.bekleyen_senkron_kaydet = desktop.HayvanTakipSistemi.bekleyen_senkron_kaydet.__get__(app)
+        app.json_dosyasi_kaydet = desktop.HayvanTakipSistemi.json_dosyasi_kaydet.__get__(app)
+        known = {"ciftlik_id": "farm-a", "base_son_guncelleme": "01/06/2026 10:00:00"}
+        old = {"upserts": {
+            "legacy-new": {"ciftlik_id": None, "kupe_no": "OLD", "_sync_is_create": True},
+            "mother": {**known, "_sync_births": {"yavru_idler": ["calf"]}},
+            "calf": {"_sync_is_create": True},
+            "known": known,
+        }, "deletes": {"other": {**known, "ciftlik_id": "farm-b"}}}
+        app.bekleyen_senkron = copy.deepcopy(old)
+        with patch.object(app, "bekleyen_senkron_kaydet", return_value=False):
+            assert not app.eski_senkron_kuyrugunu_ayir()
+            assert app.bekleyen_senkron == old
+        assert app.bekleyen_senkron_kaydet()
+        assert app.eski_senkron_kuyrugunu_ayir()
+        app.bekleyen_senkron = app.bekleyen_senkron_yukle()
+        assert not app.bekleyen_senkron_var()
+        assert app.eski_senkron_inceleme_idleri() == {"legacy-new", "mother", "calf", "known", "other"}
+        entries = {row["hayvan_id"]: key for key, row in app.bekleyen_senkron["inceleme"].items()}
+        birth = app.bekleyen_senkron["inceleme"][entries["mother"]]
+        assert set(birth["kayitlar"]) == {"mother", "calf"}
+        app._api_son_idler = set()
+        app.hayvanlar = {**old["upserts"], "new": {"ad": "new", "ciftlik_id": "farm-a", "_sync_is_create": True}}
+        assert app.bekleyen_senkron_snapshot_guncelle()
+        assert set(app.bekleyen_senkron["upserts"]) == {"new"}
+        assert app.eski_senkron_kaydini_kuyruga_al(entries["known"], "farm-a")
+        for key in ("legacy-new", "mother", "other"):
+            try:
+                app.eski_senkron_kaydini_kuyruga_al(entries[key], "farm-a")
+            except desktop.ApiHatasi as error:
+                assert error.status in {403, 409}
+            else:
+                raise AssertionError("Unverified farm data was adopted.")
+        assert app.eski_senkron_inceleme_idleri() == {"legacy-new", "mother", "calf", "other"}
+
+
+def desktop_milk_queue_survives_restart_and_reconciles():
+    with TemporaryDirectory() as folder:
+        def client(account):
+            app = app_fixture()
+            app.data_dir = folder
+            app.api_url = "http://fixture.test"
+            app.api_kullanici = {"id": account, "ciftlik_id": "farm-a"}
+            app.json_dosyasi_kaydet = desktop.HayvanTakipSistemi.json_dosyasi_kaydet.__get__(app)
+            return app
+
+        day = (date.today() - timedelta(days=1)).isoformat()
+        other_day = (date.today() - timedelta(days=2)).isoformat()
+        milk = {"tarih": day, "litre": "135.25", "sagmal_sayisi": 17}
+        app = client("original")
+        app.sut_kuyruguna_ekle("farm-a", milk)
+        app.sut_kuyruguna_ekle("farm-a", {**milk, "tarih": other_day})
+        app = client("original")
+        assert len(app.sut_bekleyen_kayitlar("farm-a")) == 2
+        assert client("different").sut_bekleyen_kayitlar("farm-a") == []
+        calls = []
+
+        def request(method, path, payload=None, **_):
+            assert "/farm-a/" in path
+            calls.append(method)
+            if method == "POST":
+                assert set(payload) == {"tarih", "litre", "sagmal_sayisi"}
+                raise desktop.ApiHatasi("duplicate", status=409)
+            return {"kayitlar": [{**milk, "litre": 135.250}, {**milk, "tarih": other_day, "litre": 90}]}
+
+        with patch.object(app, "api_istek", side_effect=desktop.ApiHatasi("offline")):
+            assert not app.sut_kuyrugunu_gonder()
+            assert len(app.sut_bekleyen_kayitlar("farm-a")) == 2
+        app.api_istek = request
+        assert app.sut_kuyrugunu_gonder()
+        assert calls == ["POST", "GET", "POST", "GET"]
+        [conflict] = app.sut_bekleyen_kayitlar("farm-a")
+        assert conflict["tarih"] == other_day and conflict["hata"] and conflict["litre"] == "135.25"
+        assert not app.sut_kuyrugunu_gonder()
+        assert app.sut_bekleyen_kaydi_sil("farm-a", conflict["id"])
+        assert not app.sut_bekleyen_kayitlar("farm-a")
 
 
 def dashboard_counts_due_insemination_without_manual_date():
@@ -213,6 +299,8 @@ def main():
     rejected_write_is_not_offline_success()
     edits_during_sync_survive()
     pending_queue_cannot_change_owner()
+    legacy_queue_is_preserved_and_unblocks_new_writes()
+    desktop_milk_queue_survives_restart_and_reconciles()
     dashboard_counts_due_insemination_without_manual_date()
     stale_snapshot_cannot_delete_new_insemination()
     history_is_scoped_to_current_farm()
@@ -236,7 +324,7 @@ def main():
     assert set(app.geri_al_kayit_farki(0)["geri_yuklenecek"]) == {"B"}
     for path in ("api.py", "database.py", "schemas.py", "alp_ziraat_is_kurallari.py"):
         assert (ROOT / path).read_bytes() == (ROOT / "api_deploy" / path).read_bytes(), path
-    print("Sync integrity smoke passed (9 behavioral checks + deploy parity).")
+    print("Sync integrity smoke passed (legacy queue, milk queue and deploy parity included).")
 
 
 if __name__ == "__main__":

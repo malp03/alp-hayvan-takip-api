@@ -1,5 +1,6 @@
 import ctypes
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,40 @@ from installer import setup_installer as setup
 
 @unittest.skipUnless(sys.platform == "win32", "Windows setup test")
 class InstallerDiagnosticsTests(unittest.TestCase):
+    def test_zip_installer_waits_without_stopping_app(self):
+        script = Path(__file__).resolve().parents[1] / "installer" / "install.ps1"
+        ps = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ALP_TEST_ZIP_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+$commands = $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]}, $true)
+if ($commands.GetCommandName() -match '^(taskkill(\.exe)?|Stop-Process)$') { throw 'Installer still stops processes' }
+$wait = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Wait-RunningApp'}, $true)
+. ([scriptblock]::Create($wait.Extent.Text))
+$exeName = 'ALP_Ziraat_Suru_Takip.exe'
+$running = $true
+function Get-Process {
+    [CmdletBinding()] param([string]$Name)
+    if ($Name -ne 'ALP_Ziraat_Suru_Takip') { throw "Unexpected image name: $Name" }
+    if ($running) { return @{Id=123} }
+}
+try {
+    Wait-RunningApp -TimeoutSeconds 0
+    throw 'Installer continued while application was open'
+} catch {
+    if ($_.Exception.Message -notlike 'Uygulama hala acik*') { throw }
+}
+$running = $false
+Wait-RunningApp -TimeoutSeconds 0
+"""
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            env={**os.environ, "ALP_TEST_ZIP_SCRIPT": str(script)}, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="alp_installer_test_")))
         self.install_dir = self.root / "program"

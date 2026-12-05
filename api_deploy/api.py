@@ -148,11 +148,19 @@ def istemci_politikasi_goster(istek: Request):
 ANDROID_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64"}
 
 
-def android_guncelleme_bilgisi(abi_sirasi=""):
+def android_guncelleme_bilgisi(abi_sirasi="", istemci_platform="", istemci_build=""):
     try:
         veri = json.loads(os.getenv("ALP_ANDROID_UPDATE", "") or "{}")
         if not isinstance(veri, dict):
             return None
+        min_istege_bagli_build = veri.get("min_optional_client_build")
+        if min_istege_bagli_build is not None:
+            # Older Android builds treated any available manifest as mandatory.
+            if (type(min_istege_bagli_build) is not int or not 1 <= min_istege_bagli_build <= 2_100_000_000
+                    or veri.get("mandatory") is not False or istemci_platform != "android"
+                    or not re.fullmatch(r"[0-9]{1,10}", istemci_build)
+                    or int(istemci_build) < min_istege_bagli_build):
+                return None
         genel = android_paketini_dogrula(veri)
         if genel is None:
             return None
@@ -194,8 +202,10 @@ def android_paketini_dogrula(veri):
 
 
 @app.get("/api/android-update")
-def android_guncellemesini_goster(abi: str = Query(default="", max_length=100)):
-    return JSONResponse({"update": android_guncelleme_bilgisi(abi)}, headers={"Cache-Control": "no-store"})
+def android_guncellemesini_goster(istek: Request, abi: str = Query(default="", max_length=100)):
+    guncelleme = android_guncelleme_bilgisi(abi, istek.headers.get("X-ALP-Platform", ""),
+                                          istek.headers.get("X-ALP-Version", ""))
+    return JSONResponse({"update": guncelleme}, headers={"Cache-Control": "no-store"})
 
 cors_origins = [
     origin.strip()
@@ -471,26 +481,21 @@ def test_temizligi_izinli():
         raise HTTPException(404, "Bu işlem yalnızca açıkça etkinleştirilmiş yerel test ortamında kullanılabilir.")
 
 
-def giris_denemesini_sinirla(db, istek, kullanici_adi):
+def giris_denemesini_sinirla(db, kapsam, sinir, *, temizle=False):
     pencere_suresi = 300
     simdi_saniye = int(time.time())
     pencere = simdi_saniye // pencere_suresi
-    adres = istek.client.host if istek.client else "unavailable"
     model = models.GirisDenemePenceresi
     insert = postgres_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
-    sinir_asildi = False
-    for kapsam, sinir in ((f"address:{adres}", 120), (f"account:{kullanici_adi}", 10)):
-        anahtar = hashlib.sha256(kapsam.encode()).hexdigest()
-        ekle = insert(model).values(anahtar=anahtar, pencere=pencere, adet=1)
-        adet = db.execute(ekle.on_conflict_do_update(
-            index_elements=[model.anahtar, model.pencere], set_={"adet": model.adet + 1}
-        ).returning(model.adet)).scalar_one()
-        if adet > sinir:
-            sinir_asildi = True
-            break
-    db.query(model).filter(model.pencere < pencere - 1).delete(synchronize_session=False)
+    anahtar = hashlib.sha256(kapsam.encode()).hexdigest()
+    ekle = insert(model).values(anahtar=anahtar, pencere=pencere, adet=1)
+    adet = db.execute(ekle.on_conflict_do_update(
+        index_elements=[model.anahtar, model.pencere], set_={"adet": model.adet + 1}
+    ).returning(model.adet)).scalar_one()
+    if temizle:
+        db.query(model).filter(model.pencere < pencere - 1).delete(synchronize_session=False)
     db.commit()
-    if sinir_asildi:
+    if adet > sinir:
         logger.warning("Login limit reached.")
         raise HTTPException(429, "Çok fazla giriş denemesi. Biraz bekleyin.",
                             headers={"Retry-After": str(pencere_suresi - simdi_saniye % pencere_suresi)})
@@ -630,6 +635,8 @@ def hayvan_arama_eslesir(hayvan: models.Hayvan, arama: Any, *, kaynak: str = "no
     ciftlik_rakam = kupe_arama_rakamlar(ciftlik)
 
     if metin(kaynak, upper=True) == "KAMERA":
+        if ciftlik and kupe_eslesme_anahtari(arama_metin) == kupe_eslesme_anahtari(ciftlik):
+            return True
         if arama_temiz and kupe_arama_temizle(resmi) and arama_temiz == kupe_arama_temizle(resmi):
             return True
         if len(arama_rakam) >= 6 and ciftlik_rakam and ciftlik_rakam.endswith(arama_rakam[-6:]):
@@ -2283,9 +2290,11 @@ def health(istek: Request, response: Response, db: Session = Depends(get_db)):
 @app.post("/api/auth/login", response_model=schemas.LoginResponse)
 def login(giris: schemas.LoginRequest, istek: Request, db: Session = Depends(get_db)):
     kullanici_adi = giris.kullanici_adi.strip().lower()
-    giris_denemesini_sinirla(db, istek, kullanici_adi)
+    adres = istek.client.host if istek.client else "unavailable"
+    giris_denemesini_sinirla(db, f"address:{adres}", 120, temizle=True)
     kullanici = db.query(models.Kullanici).filter_by(kullanici_adi=kullanici_adi).with_for_update().first()
     if not kullanici or not kullanici.aktif or not sifre_dogrula(giris.sifre, kullanici.sifre_hash):
+        giris_denemesini_sinirla(db, f"account:{kullanici_adi}", 10)
         logger.warning("Password login rejected.")
         raise HTTPException(status_code=401, detail="Kullanıcı adı veya şifre hatalı.")
     kullanici.son_giris = simdi()
