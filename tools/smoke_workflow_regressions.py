@@ -281,7 +281,7 @@ def check_desktop_birth_delete():
         app._api_son_idler = {h_id}
         app._api_base_versions = {h_id: mother["son_guncelleme"]}
         app.geri_al_yigini = []
-        app.islem_kaydi_baslat = lambda *args: app.geri_al_yigini.append({"etkilenen_idler": []})
+        app.islem_kaydi_baslat = lambda *args, **kwargs: app.geri_al_yigini.append({"etkilenen_idler": []})
         app.ekranlari_guncelle = lambda: None
 
         def request(method, path, **kwargs):
@@ -368,7 +368,7 @@ def check_cached_writes_and_permanent_delete():
                           cins="Düve", dogum_tarihi="01/01/2023")
         h_id = original["id"]
         app = app_fixture()
-        app.api_kullanici = {"rol": "admin"}
+        app.api_kullanici = {"id": user.id, "rol": "admin"}
         app.json_dosyasi_yukle = lambda *args: {h_id: copy.deepcopy(original)}
         app.api_hayvanlari_yukle = lambda: (_ for _ in ()).throw(ApiHatasi("cold start", status=503))
         app.hayvanlar = app.veri_yukle(hata_mesaji_goster=False)
@@ -444,7 +444,7 @@ def check_birth_queue_restarts():
         user = db.query(models.Kullanici).filter_by(kullanici_adi="regression-admin").one()
         h_id = "offline-new-mother"
         app = app_fixture()
-        app.api_kullanici = {"rol": "admin"}
+        app.api_kullanici = {"id": user.id, "rol": "admin"}
         app.api_cevrimdisi = True
         app._api_son_idler.clear()
         app._api_base_versions.clear()
@@ -470,7 +470,7 @@ def check_birth_queue_restarts():
         def restart():
             previous = apps[-1]
             restarted = app_fixture()
-            restarted.api_kullanici = {"rol": "admin"}
+            restarted.api_kullanici = {"id": user.id, "rol": "admin"}
             restarted.bekleyen_senkron = copy.deepcopy(previous.bekleyen_senkron)
             restarted.json_dosyasi_yukle = lambda *args: copy.deepcopy(previous.hayvanlar)
             restarted.hayvanlar = restarted.api_onbellek_hayvanlari_yukle()

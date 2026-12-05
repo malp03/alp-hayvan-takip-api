@@ -27,6 +27,7 @@ def prepare_appdata():
     for key in LIVE_ENV_KEYS:
         os.environ.pop(key, None)
     os.environ["APPDATA"] = tmp
+    os.environ["ALP_SMOKE_TEST"] = "1"
     cfg_dir = Path(tmp) / "ALP Ziraat" / "HayvanTakip"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "api_ayarlar.json").write_text(

@@ -20,6 +20,11 @@ SMOKE_ENV_BLOCKLIST = (
     "ALP_MIN_ANDROID_BUILD",
     "ALP_BLOCK_LEGACY_CLIENTS",
     "ALP_ANDROID_UPDATE",
+    "ALP_ALLOW_TEST_RESET",
+    "ALP_BACKUP_SERVICE_TOKEN",
+    "ALP_BACKUP_SUPABASE_URL",
+    "ALP_BACKUP_SUPABASE_KEY",
+    "ALP_ENABLE_API_DOCS",
 )
 
 PYTHON_FILES = [
@@ -42,13 +47,16 @@ PYTHON_FILES = [
     "tools/server_backup.py",
     "tools/smoke_api.py",
     "tools/smoke_release_24.py",
+    "tools/smoke_safety_controls.py",
     "tools/smoke_client_policy.py",
     "tools/smoke_database_config.py",
     "tools/smoke_sync_integrity.py",
     "tools/smoke_workflow_regressions.py",
+    "tools/smoke_mobile_desktop_bridge.py",
     "tools/smoke_admin_popups.py",
     "tools/smoke_exports.py",
     "tools/smoke_update.py",
+    "tools/smoke_installer_diagnostics.py",
     "tools/smoke_login.py",
     "tools/smoke_offline_login.py",
     "tools/smoke_remember_logout.py",
@@ -92,6 +100,7 @@ def main():
     run_step("Admin popup UI smoke", [sys.executable, str(ROOT / "tools" / "smoke_admin_popups.py")])
     run_step("Export smoke", [sys.executable, str(ROOT / "tools" / "smoke_exports.py")])
     run_step("Update smoke", [sys.executable, str(ROOT / "tools" / "smoke_update.py")])
+    run_step("Windows installer diagnostics", [sys.executable, str(ROOT / "tools" / "smoke_installer_diagnostics.py")])
     run_step("Login UI smoke", [sys.executable, str(ROOT / "tools" / "smoke_login.py")])
     run_step("Offline login smoke", [sys.executable, str(ROOT / "tools" / "smoke_offline_login.py")])
     run_step("Remembered logout smoke", [sys.executable, str(ROOT / "tools" / "smoke_remember_logout.py")])
@@ -107,6 +116,7 @@ def main():
     run_step("API HTTP smoke", [sys.executable, str(ROOT / "tools" / "smoke_api.py")])
     run_step("Client policy HTTP smoke", [sys.executable, str(ROOT / "tools" / "smoke_client_policy.py")])
     run_step("Release v2.4 regressions", [sys.executable, str(ROOT / "tools" / "smoke_release_24.py")])
+    run_step("Safety controls", [sys.executable, str(ROOT / "tools" / "smoke_safety_controls.py")])
 
     print("\nAll smoke tests passed.", flush=True)
     return 0

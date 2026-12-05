@@ -72,6 +72,7 @@ def prepare_appdata(base_url):
     tmp = tempfile.mkdtemp(prefix="alp_login_ui_")
     clear_live_env(os.environ)
     os.environ["APPDATA"] = tmp
+    os.environ["ALP_SMOKE_TEST"] = "1"
     cfg_dir = Path(tmp) / "ALP Ziraat" / "HayvanTakip"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "api_ayarlar.json").write_text(

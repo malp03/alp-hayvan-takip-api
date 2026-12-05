@@ -10,11 +10,13 @@ import hashlib
 import hmac
 import io
 import os
+from pathlib import Path
 import queue
 import re
 import shutil
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -60,7 +62,7 @@ class IstemciKisitlamasi(ApiHatasi):
 
 
 VARSAYILAN_API_URL = "https://alp-hayvan-takip-api.onrender.com"
-APP_VERSION = "2.5"
+APP_VERSION = "2.6"
 GITHUB_REPO = "malp03/alp-hayvan-takip-api"
 GITHUB_LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 UPDATE_SETUP_ASSET = "ALP_Ziraat_Suru_Takip_Setup.exe"
@@ -1009,8 +1011,30 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             cache_dir = os.path.join(getattr(self, "data_dir", os.getcwd()), "foto_onbellek")
             self.foto_cache_dir = cache_dir
         os.makedirs(cache_dir, exist_ok=True)
-        ad = hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".jpg"
+        hesap = str((getattr(self, "api_kullanici", None) or {}).get("id") or "local")
+        ad = hashlib.sha256(f"{hesap}\0{identity}".encode("utf-8")).hexdigest() + ".jpg"
         return os.path.join(cache_dir, ad)
+
+    def foto_cache_temizle(self, *, tumu=False):
+        klasor = getattr(self, "foto_cache_dir", None)
+        if not klasor:
+            return
+        sinir = time.time() - 30 * 24 * 60 * 60
+        try:
+            dosyalar = list(Path(klasor).glob("*.jpg"))
+        except OSError:
+            return
+        for dosya in dosyalar:
+            if not re.fullmatch(r"[a-f0-9]{64}\.jpg", dosya.name):
+                continue
+            try:
+                if tumu or dosya.stat().st_mtime < sinir:
+                    dosya.unlink()
+            except OSError:
+                continue
+        if tumu:
+            with getattr(self, "_foto_cache_lock", threading.Lock()):
+                getattr(self, "_foto_url_cache", {}).clear()
 
     def foto_cache_oku(self, foto):
         yol = self.foto_cache_dosya_yolu(foto)
@@ -2037,6 +2061,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         self.log_file = os.path.join(self.log_dir, "masaustu.log")
         os.makedirs(self.islem_yedek_dir, exist_ok=True)
         os.makedirs(self.foto_cache_dir, exist_ok=True)
+        self.foto_cache_temizle()
         os.makedirs(self.log_dir, exist_ok=True)
 
         self.eski_veriyi_tasi("hayvan_verileri.json", self.data_file)
@@ -2392,7 +2417,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         tk.Label(kart, text="Sürüm kontrolü yapılamadı", bg=self.renkler["kart_arkaplan"], fg=self.renkler["yazi_rengi"], font=("Segoe UI", 17, "bold")).pack(anchor="w", padx=20, pady=(18, 8))
         tk.Label(
             kart,
-            text="Uygulamanın son sürüm olduğundan emin olmak için internet bağlantısı ve GitHub release kontrolü gerekli.",
+            text="GitHub'a ulaşılamadı. Mevcut sürümle çalışmaya devam edebilir veya kontrolü tekrar deneyebilirsiniz.",
             bg=self.renkler["kart_arkaplan"],
             fg=self.renkler["muted"],
             font=("Segoe UI", 10),
@@ -2405,21 +2430,21 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         alt.pack(fill="x", padx=20, pady=(22, 18))
         self.themed_widgets.append((alt, "kart"))
 
-        def tekrar():
+        def devam():
             try:
                 pencere.grab_release()
             except tk.TclError:
                 pass
             pencere.destroy()
+
+        def tekrar():
+            devam()
             self._guncelleme_kontrol_edildi = False
             self.guncelleme_kontrolunu_baslat()
 
-        def cik():
-            self.uygulamayi_kapat()
-
-        self.modern_buton(alt, "Çıkış", cik, purpose="danger", width=12, small=True).pack(side="right")
-        self.modern_buton(alt, "Tekrar Dene", tekrar, purpose="primary", width=14, small=True).pack(side="right", padx=(0, 8))
-        pencere.protocol("WM_DELETE_WINDOW", cik)
+        self.modern_buton(alt, "Devam Et", devam, purpose="primary", width=12, small=True).pack(side="right")
+        self.modern_buton(alt, "Tekrar Dene", tekrar, purpose="default", width=14, small=True).pack(side="right", padx=(0, 8))
+        pencere.protocol("WM_DELETE_WINDOW", devam)
 
     def guncelleme_zorunlu_penceresi(self, release):
         tag = release.get("tag_name") or release.get("name") or "-"
@@ -2655,6 +2680,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             raise ApiHatasi("Offline oturum farkli bir API adresi icin kayitli.")
         if not self.yerel_sifre_dogrula(sifre, cache.get("sifre_hash")):
             raise ApiHatasi("Offline oturum sifresi hatali.")
+        self.senkron_hesabini_dogrula(cache.get("kullanici") or {}, eskiye_izin_ver=True)
         self.api_token = None
         self.api_kullanici = cache.get("kullanici") or {}
         self.api_offline_oturum = True
@@ -2743,6 +2769,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         if cache.get("api_url") and cache.get("api_url") != getattr(self, "api_url", ""):
             return False
         try:
+            self.senkron_hesabini_dogrula(cache.get("kullanici") or {}, eskiye_izin_ver=True)
+        except ApiHatasi:
+            return False
+        try:
             yanit = self.api_istek(
                 "POST",
                 "/api/auth/device-login",
@@ -2753,6 +2783,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             token = (yanit or {}).get("access_token")
             if not token:
                 return False
+            self.senkron_hesabini_dogrula((yanit or {}).get("kullanici") or {}, eskiye_izin_ver=True)
             self.api_token = token
             self.api_kullanici = (yanit or {}).get("kullanici") or cache.get("kullanici") or {}
             self.api_offline_oturum = False
@@ -2780,6 +2811,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         if not device_token or not kullanici:
             return self.taninan_bilgisayar_giris_dene()
         if cache.get("api_url") and cache.get("api_url") != getattr(self, "api_url", ""):
+            return False
+        try:
+            self.senkron_hesabini_dogrula(kullanici, eskiye_izin_ver=True)
+        except ApiHatasi:
             return False
         self.api_token = None
         self.api_kullanici = kullanici
@@ -2823,6 +2858,47 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
     def bekleyen_senkron_var(self):
         return self.bekleyen_senkron_sayisi() > 0
 
+    def senkron_hesabini_dogrula(self, kullanici=None, *, sahiplen=False, eskiye_izin_ver=False):
+        with self.senkron_kuyruk_kilidi():
+            kuyruk = getattr(self, "bekleyen_senkron", None)
+            if kuyruk is None:
+                return
+            dolu = self.bekleyen_senkron_var()
+            sahip = kuyruk.get("sahip") if dolu else None
+            hesap = kullanici if kullanici is not None else (getattr(self, "api_kullanici", None) or {})
+            hesap_id = str(hesap.get("id") or "")
+            if sahip and sahip.get("id") != hesap_id:
+                raise ApiHatasi("Bu bilgisayarda başka bir hesabın bekleyen işlemleri var. Önce o hesapla giriş yapıp senkronize edin.", status=403)
+            if dolu and not sahip and not eskiye_izin_ver:
+                raise ApiHatasi("Eski bekleyen kayıtlar hesap onayı gerektiriyor. Senkronize düğmesinden kontrol edin.", status=409)
+            if sahiplen:
+                if not hesap_id:
+                    raise ApiHatasi("Bekleyen kayıt için geçerli bir kullanıcı oturumu gerekli.", status=403)
+                kuyruk["sahip"] = {"id": hesap_id}
+
+    def eski_senkron_kuyrugunu_onayla(self):
+        with self.senkron_kuyruk_kilidi():
+            kuyruk = getattr(self, "bekleyen_senkron", None) or {}
+            if not self.bekleyen_senkron_var() or kuyruk.get("sahip"):
+                return True
+            hesap = getattr(self, "api_kullanici", None) or {}
+            ciftlik = getattr(self, "admin_aktif_ciftlik_id", None) if hesap.get("rol") == "admin" else hesap.get("ciftlik_id")
+            kayitlar = [v for grup in ("upserts", "deletes") for v in (kuyruk.get(grup) or {}).values()]
+            if not hesap.get("id") or not ciftlik or any(v.get("ciftlik_id") != ciftlik for v in kayitlar):
+                messagebox.showwarning("Senkronizasyon", "Eski bekleyen kayıtların tamamı seçili çiftliğe ait değil. Kayıtlar korunuyor; gönderilmedi.", parent=self.root)
+                return False
+            if not messagebox.askyesno(
+                "Bekleyen Kayıtlar",
+                "Bu eski kayıtların kullanıcı bilgisi yok. Bunları bu hesapla yaptığınızdan eminseniz gönderimi onaylayın.",
+                parent=self.root,
+            ):
+                return False
+            kuyruk["sahip"] = {"id": str(hesap["id"])}
+            if self.bekleyen_senkron_kaydet():
+                return True
+            kuyruk.pop("sahip", None)
+            return False
+
     def senkron_inceleme_kayitlari(self):
         kullanici = getattr(self, "api_kullanici", None) or {}
         admin = kullanici.get("rol") == "admin"
@@ -2851,6 +2927,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         return self._senkron_kuyruk_kilidi
 
     def _bekleyen_senkron_upsert(self, h_id, veri):
+        if getattr(self, "api_kullanici", None):
+            self.senkron_hesabini_dogrula(sahiplen=True)
         h_id = str(h_id)
         self.bekleyen_senkron.setdefault("deletes", {}).pop(h_id, None)
         onceki = (self.bekleyen_senkron.get("upserts", {}) or {}).get(h_id) or {}
@@ -2875,6 +2953,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             self._bekleyen_senkron_delete(h_id)
 
     def _bekleyen_senkron_delete(self, h_id):
+        if getattr(self, "api_kullanici", None):
+            self.senkron_hesabini_dogrula(sahiplen=True)
         h_id = str(h_id)
         onceki_upsert = self.bekleyen_senkron.setdefault("upserts", {}).pop(h_id, None)
         silmeler = self.bekleyen_senkron.setdefault("deletes", {})
@@ -3202,6 +3282,61 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 return self._api_istek_ham(method, path, payload=payload, timeout=timeout, auth=auth)
             raise
 
+    def api_http_yanit(self, request, timeout):
+        def oku():
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    return response.read(), str(response.headers.get("Content-Type", "")).lower()
+            except urllib.error.HTTPError as hata:
+                hata.alp_yanit = hata.read()
+                raise
+
+        root = getattr(self, "root", None)
+        if threading.current_thread() is not threading.main_thread() or not isinstance(root, tk.Misc):
+            return oku()
+        if getattr(self, "_api_istegi_bekleniyor", False):
+            raise ApiHatasi("Önceki istek tamamlanmayı bekliyor.", status=503)
+
+        onceki_grab = root.grab_current()
+        pencere = tk.Toplevel(root)
+        pencere.title("Sunucu Bağlantısı")
+        pencere.transient(onceki_grab or root)
+        pencere.resizable(False, False)
+        pencere.protocol("WM_DELETE_WINDOW", lambda: None)
+        tk.Label(pencere, text="Sunucu yanıtı bekleniyor...", padx=25, pady=20).pack()
+        pencere.grab_set()
+        sonuc = queue.Queue(maxsize=1)
+        bitti = tk.BooleanVar(master=pencere, value=False)
+        self._api_istegi_bekleniyor = True
+
+        def worker():
+            try:
+                sonuc.put((oku(), None))
+            except Exception as hata:
+                sonuc.put((None, hata))
+
+        def kontrol():
+            if sonuc.empty():
+                pencere.after(35, kontrol)
+            else:
+                bitti.set(True)
+
+        try:
+            threading.Thread(target=worker, daemon=True, name="alp-http-yanit").start()
+            kontrol()
+            if not bitti.get():
+                pencere.wait_variable(bitti)
+            deger, hata = sonuc.get_nowait()
+            if hata is not None:
+                raise hata
+            return deger
+        finally:
+            self._api_istegi_bekleniyor = False
+            if pencere.winfo_exists():
+                pencere.destroy()
+            if onceki_grab is not None and onceki_grab.winfo_exists():
+                onceki_grab.grab_set()
+
     def _api_istek_ham(self, method, path, payload=None, timeout=12, auth=True):
         if not getattr(self, "api_url", ""):
             raise ApiHatasi("API adresi ayarlı değil.")
@@ -3223,31 +3358,29 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 headers=headers,
                 method=method,
             )
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read().decode("utf-8")
-                if not raw:
-                    self.api_baglanti_durumu_ata("online")
-                    return None
-                try:
-                    sonuc = json.loads(raw)
-                except json.JSONDecodeError as e:
-                    content_type = str(response.headers.get("Content-Type", "")).lower()
-                    if "text/html" in content_type or raw.lstrip().startswith("<"):
-                        raise ApiHatasi(
-                            "Render servisi uyanıyor. Lütfen bağlantı kurulana kadar bekleyin.",
-                            status=503,
-                        ) from e
-                    raise ApiHatasi("API geçersiz bir yanıt döndürdü.") from e
-                if politika_yolu and isinstance(sonuc, dict):
-                    self.istemci_politikasini_guncelle(sonuc if yol == "/api/client-policy" else sonuc.get("client_policy"))
+            body, content_type = self.api_http_yanit(request, timeout)
+            raw = body.decode("utf-8")
+            if not raw:
                 self.api_baglanti_durumu_ata("online")
-                if method.upper() != "GET" and path.startswith("/api/hayvanlar"):
-                    self.ui_threadinde_calistir(self.api_son_islemleri_yenile_async)
-                return sonuc
+                return None
+            try:
+                sonuc = json.loads(raw)
+            except json.JSONDecodeError as e:
+                if "text/html" in content_type or raw.lstrip().startswith("<"):
+                    raise ApiHatasi(
+                        "Render servisi uyanıyor. Lütfen bağlantı kurulana kadar bekleyin.", status=503,
+                    ) from e
+                raise ApiHatasi("API geçersiz bir yanıt döndürdü.") from e
+            if politika_yolu and isinstance(sonuc, dict):
+                self.istemci_politikasini_guncelle(sonuc if yol == "/api/client-policy" else sonuc.get("client_policy"))
+            self.api_baglanti_durumu_ata("online")
+            if method.upper() != "GET" and path.startswith("/api/hayvanlar"):
+                self.ui_threadinde_calistir(self.api_son_islemleri_yenile_async)
+            return sonuc
         except ApiHatasi:
             raise
         except urllib.error.HTTPError as e:
-            detay = e.read().decode("utf-8", errors="replace")
+            detay = getattr(e, "alp_yanit", b"").decode("utf-8", errors="replace")
             mesaj = detay
             try:
                 parsed = json.loads(detay)
@@ -3283,14 +3416,16 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 auth=False
             )
         except ApiHatasi as e:
-            if e.status in (400, 401, 403) or isinstance(e, IstemciKisitlamasi):
+            if e.status in (400, 401, 403, 429) or isinstance(e, IstemciKisitlamasi):
                 raise
             return self.offline_giris_dene(kullanici_adi, sifre, e)
         token = (yanit or {}).get("access_token")
         if not token:
             raise ApiHatasi("API giriş yanıtında token yok.")
+        kullanici = (yanit or {}).get("kullanici") or {}
+        self.senkron_hesabini_dogrula(kullanici, eskiye_izin_ver=True)
         self.api_token = token
-        self.api_kullanici = (yanit or {}).get("kullanici") or {}
+        self.api_kullanici = kullanici
         self.api_offline_oturum = False
         self.api_baglanti_durumu_ata("online", ui_guncelle=False)
         self._offline_kullanici_adi = str(kullanici_adi or "").strip().lower()
@@ -3498,6 +3633,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             if getattr(self, "_istemci_kisitlamasi", None):
                 raise IstemciKisitlamasi(self._istemci_kisitlamasi)
             self.api_online_oturum_ac()
+            if getattr(self, "api_kullanici", None):
+                self.senkron_hesabini_dogrula()
             with self.senkron_kuyruk_kilidi():
                 bekleyen = copy.deepcopy(self.bekleyen_senkron)
             upserts = bekleyen.get("upserts", {}) or {}
@@ -3685,6 +3822,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
     def bekleyen_senkronu_hayvanlara_yansit(self, hayvanlar):
         with self.senkron_kuyruk_kilidi():
             bekleyen = getattr(self, "bekleyen_senkron", {}) or {}
+            sahip = bekleyen.get("sahip")
+            hesap = getattr(self, "api_kullanici", None) or {}
+            if sahip and sahip.get("id") != str(hesap.get("id") or ""):
+                return hayvanlar
             for h_id, veri in (bekleyen.get("upserts") or {}).items():
                 hayvanlar[str(h_id)] = copy.deepcopy(veri)
                 hayvanlar[str(h_id)].pop("_sync_births", None)
@@ -3816,6 +3957,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 "Bağlantı kuruluyor ve senkronizasyon devam ediyor.",
                 parent=getattr(self, "root", None),
             )
+        if not self.eski_senkron_kuyrugunu_onayla():
+            return False
         self._api_senkronizasyon_devam_ediyor = True
         self.api_baglanti_durumu_ata("checking")
 
@@ -3911,12 +4054,18 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
     def oturumu_kapat_ve_login(self, onay_iste=True):
         if not getattr(self, "api_modu", False):
             return self.uygulamayi_kapat()
+        if self.bekleyen_senkron_var():
+            messagebox.showwarning("Çıkış Yap", "Bekleyen kayıtlar var. Hesabı değiştirmeden önce bu hesapla senkronize edin.", parent=self.root)
+            return False
+        if any(getattr(self, alan, False) for alan in ("_api_senkronizasyon_devam_ediyor", "_otomatik_baglanti_kontrol_ediliyor", "_api_istegi_bekleniyor")):
+            return False
         if onay_iste and not messagebox.askyesno("Çıkış Yap", "Oturum kapatılıp giriş ekranına dönülsün mü?", parent=self.root):
             return
         self.taninan_bilgisayar_temizle()
         self._offline_kullanici_adi = None
         self._offline_sifre = None
         self.aktif_zamanlayicilari_durdur()
+        self.foto_cache_temizle(tumu=True)
         for child in self.root.winfo_children():
             child.destroy()
         self.themed_widgets = []
@@ -5997,14 +6146,19 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             return False
 
     def veritabani_hazirla(self):
-        from database import Base, SessionLocal, engine, ensure_postgres_schema_updates, ensure_postgres_security, ensure_sqlite_schema
+        hazir = getattr(self, "_yerel_session_factory", None)
+        if hazir is not None:
+            return hazir
+        from database import Base, _default_sqlite_url, ensure_sqlite_schema
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
         import models
         _ = models.Hayvan
-        Base.metadata.create_all(bind=engine)
-        ensure_sqlite_schema()
-        ensure_postgres_schema_updates()
-        ensure_postgres_security()
-        return SessionLocal
+        local_engine = create_engine(_default_sqlite_url(), connect_args={"check_same_thread": False})
+        Base.metadata.create_all(bind=local_engine)
+        ensure_sqlite_schema(local_engine)
+        self._yerel_session_factory = sessionmaker(autocommit=False, autoflush=False, bind=local_engine)
+        return self._yerel_session_factory
 
     def bos_yoksa_none(self, deger):
         if deger is None:
@@ -6186,7 +6340,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         return None
 
     def kupe_cakismasi_var(self, resmi_kupe, ciftlik_kupe, haric_id=None, ciftlik_id=None):
-        kupeler = {str(k or "").strip().upper() for k in (resmi_kupe, ciftlik_kupe) if k}
+        def anahtar(deger):
+            return re.sub(r"\s+", "", str(deger or "").upper())
+
+        kupeler = {anahtar(k) for k in (resmi_kupe, ciftlik_kupe)} - {""}
         if not kupeler:
             return False
         haric_id = str(haric_id) if haric_id is not None else None
@@ -6196,7 +6353,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 continue
             if hedef_ciftlik_id and str(hayvan.get("ciftlik_id") or "") != hedef_ciftlik_id:
                 continue
-            if kupeler.intersection(self.hayvan_kimlikleri(h_id, hayvan)):
+            if kupeler.intersection(anahtar(k) for k in self.hayvan_kimlikleri(h_id, hayvan)):
                 return True
         return False
 
@@ -6369,6 +6526,14 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             self.geri_al_etkilenenleri_isaretle(kupe_no)
         self._son_kayit_stale_update = False
         if getattr(self, "api_modu", False):
+            if getattr(self, "api_kullanici", None):
+                try:
+                    self.senkron_hesabini_dogrula()
+                except ApiHatasi as e:
+                    self._api_son_hata = str(e)
+                    if hata_mesaji_goster:
+                        self.mesaj_kutusu_goster("warning", "Bekleyen Kayıtlar", str(e))
+                    return False
             if self.offline_modda_mi() or self.api_yazma_kuyruga_alinmali_mi(kupe_no):
                 self.bekleyen_senkron_snapshot_guncelle(kupe_no)
                 if ui_guncelle:
@@ -6561,13 +6726,28 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
 
     def islem_gecmisi_yukle(self):
         try:
-            from database import SessionLocal
-            from models import IslemGecmisi
-            db = SessionLocal()
-            gecmis = [{'id': g.id, 'zaman': g.zaman, 'aciklama': g.detay} for g in db.query(IslemGecmisi).all()]
-            db.close()
-            return self.islem_gecmisi_sirala(gecmis)
-        except:
+            yol = getattr(self, "islem_gecmisi_file", None)
+            if yol and os.path.isfile(yol):
+                kayitlar = self.json_dosyasi_yukle(yol, [], "islem_gecmisi")
+                return self.islem_gecmisi_sirala(kayitlar)[:500]
+            # Read legacy desktop history only; never use the API's SQL settings.
+            yerel = os.path.abspath(os.path.join(self.data_dir, "alp_veri.db"))
+            if not os.path.isfile(yerel):
+                return []
+            db = sqlite3.connect(f"{Path(yerel).as_uri()}?mode=ro", uri=True)
+            try:
+                tablo = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='islem_gecmisi'").fetchone()
+                if not tablo:
+                    return []
+                kayitlar = [
+                    {"id": i, "zaman": z, "aciklama": a}
+                    for i, z, a in db.execute("SELECT id, zaman, detay FROM islem_gecmisi")
+                ]
+                return self.islem_gecmisi_sirala(kayitlar)[:500]
+            finally:
+                db.close()
+        except Exception as hata:
+            self.hata_gunlugu_yaz("Yerel işlem geçmişi okunamadı", hata)
             return []
 
     def islem_gecmisi_sirala(self, kayitlar):
@@ -6582,43 +6762,43 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
 
         return sorted(kayitlar if isinstance(kayitlar, list) else [], key=zaman_degeri, reverse=True)
 
-    def islem_kaydi_baslat(self, aciklama, geri_alinabilir=True, geri_alinamaz_neden=None):
+    def islem_kaydi_baslat(self, aciklama, geri_alinabilir=True, geri_alinamaz_neden=None, *, hayvan_id=None):
         if hasattr(self, "hayvanlar"):
             try:
+                kapsam = None if hayvan_id is None else {str(hayvan_id)}
+                onceki = self.hayvanlar if kapsam is None else {i: self.hayvanlar[i] for i in kapsam if i in self.hayvanlar}
                 self.geri_al_yigini.append({
                     "zaman": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
                     "aciklama": aciklama,
                     "geri_alinabilir": bool(geri_alinabilir),
                     "geri_alinamaz_neden": geri_alinamaz_neden or "",
-                    "hayvanlar": copy.deepcopy(self.hayvanlar),
+                    "hayvanlar": copy.deepcopy(onceki) if geri_alinabilir else {},
+                    "kapsam": kapsam,
                     "etkilenen_idler": [],
                 })
                 if len(self.geri_al_yigini) > 10:
                     self.geri_al_yigini.pop(0)
-            except Exception:
-                pass
+            except Exception as hata:
+                self.hata_gunlugu_yaz("Geri alma kaydı oluşturulamadı", hata)
         try:
-            from database import SessionLocal
-            from models import IslemGecmisi
-            import uuid
-            db = SessionLocal()
             zaman_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-            yeni = IslemGecmisi(id=uuid.uuid4().hex, zaman=zaman_str, detay=aciklama)
-            db.add(yeni)
-            db.commit()
-            db.close()
-            self.islem_gecmisi.insert(0, {'zaman': zaman_str, 'aciklama': aciklama})
-            if len(self.islem_gecmisi) > 500:
-                self.islem_gecmisi.pop()
-        except:
-            pass
+            kayitlar = [{"id": uuid.uuid4().hex, "zaman": zaman_str, "aciklama": aciklama},
+                        *getattr(self, "islem_gecmisi", [])][:500]
+            self.islem_gecmisi = kayitlar
+            yol = getattr(self, "islem_gecmisi_file", None)
+            if yol:
+                self.json_dosyasi_kaydet(yol, kayitlar, "islem_gecmisi", "Yerel Geçmiş Kayıt Hatası", yedekle=False)
+        except Exception as hata:
+            self.hata_gunlugu_yaz("Yerel işlem geçmişi yazılamadı", hata)
 
     def geri_al_etkilenenleri_isaretle(self, h_id=None):
         if not getattr(self, "geri_al_yigini", None):
             return
         kayit = self.geri_al_yigini[-1]
         if h_id is None:
-            fark = self.geri_al_farki_hesapla(kayit.get("hayvanlar"), self.hayvanlar)
+            kapsam = kayit.get("kapsam")
+            sonraki = self.hayvanlar if kapsam is None else {i: self.hayvanlar[i] for i in kapsam if i in self.hayvanlar}
+            fark = self.geri_al_farki_hesapla(kayit.get("hayvanlar"), sonraki)
             idler = list(fark["geri_yuklenecek"]) + fark["silinecek"]
         else:
             idler = [str(h_id)]
@@ -6626,7 +6806,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
 
     def geri_al_kayit_farki(self, index):
         kayit = self.geri_al_yigini[index]
-        fark = self.geri_al_farki_hesapla(kayit.get("hayvanlar", {}), self.geri_al_sonraki_durum(index))
+        onceki = kayit.get("hayvanlar", {})
+        if "etkilenen_idler" in kayit:
+            onceki = {i: onceki[i] for i in kayit["etkilenen_idler"] if i in onceki}
+        fark = self.geri_al_farki_hesapla(onceki, self.geri_al_sonraki_durum(index))
         if "etkilenen_idler" in kayit:
             idler = set(kayit["etkilenen_idler"])
             fark["geri_yuklenecek"] = {k: v for k, v in fark["geri_yuklenecek"].items() if k in idler}
@@ -6662,6 +6845,19 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         }
 
     def geri_al_sonraki_durum(self, index):
+        etkilenenler = self.geri_al_yigini[index].get("etkilenen_idler")
+        if etkilenenler is not None:
+            sonuc = {}
+            for h_id in etkilenenler:
+                veri = (getattr(self, "hayvanlar", {}) or {}).get(h_id)
+                for sonraki in self.geri_al_yigini[index + 1:]:
+                    kapsam = sonraki.get("kapsam")
+                    if sonraki.get("geri_alinabilir") is not False and (kapsam is None or h_id in kapsam):
+                        veri = sonraki.get("hayvanlar", {}).get(h_id)
+                        break
+                if veri is not None:
+                    sonuc[h_id] = veri
+            return sonuc
         if index + 1 < len(self.geri_al_yigini):
             return self.geri_al_yigini[index + 1].get("hayvanlar", {})
         return getattr(self, "hayvanlar", {}) or {}
@@ -7653,10 +7849,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             pass
     
     def dashboard_ozeti_hesapla(self):
-        bugun = datetime.now()
+        bugun = datetime.now().date()
         aktif = gebe = arsiv = bekleyen_kontrol = yaklasan_dogum = kritik = 0
         yaklasan_isler = []
-        for h_id, hayvan in self.hayvanlar.items():
+        for h_id, hayvan in tuple(self.hayvanlar.items()):
             if hayvan.get('arsivli'):
                 arsiv += 1
             aktif_mi = not hayvan.get('arsivli') and not hayvan.get('olu') and not hayvan.get('kesildi') and not hayvan.get('satildi')
@@ -7667,7 +7863,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 try:
                     g_tarihi = datetime.strptime(hayvan.get('gebelik_tarihi', ''), "%d/%m/%Y")
                     dogum_tarihi = g_tarihi + timedelta(days=283)
-                    kalan = (dogum_tarihi - bugun).days
+                    kalan = (dogum_tarihi.date() - bugun).days
                     if kalan <= 30:
                         yaklasan_dogum += 1
                         if kalan <= 7:
@@ -7677,23 +7873,17 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 except Exception:
                     pass
             if aktif_mi:
-                for toh in hayvan.get('tohumlamalar', []):
-                    if toh.get('gebe_mi') is not None:
-                        continue
-                    kontrol = toh.get('kontrol_tarihi')
-                    if not kontrol:
-                        continue
-                    try:
-                        kontrol_tarihi = datetime.strptime(kontrol, "%d/%m/%Y")
-                    except Exception:
-                        continue
+                toh = self.hayvan_bekleyen_tohumlama(hayvan)
+                tarih = tarih_oku(toh.get('tarih')) if toh else None
+                if tarih:
+                    kontrol_tarihi = tarih + timedelta(days=21)
                     kalan = (kontrol_tarihi - bugun).days
                     if kalan <= 7:
                         bekleyen_kontrol += 1
-                        if kalan < 0:
+                        if kalan <= 0:
                             kritik += 1
                         gorunen = hayvan.get('ciftlik_kupe_no') or hayvan.get('resmi_kupe_no') or h_id
-                        yaklasan_isler.append((kalan, "Gebelik kontrol", gorunen, kontrol))
+                        yaklasan_isler.append((kalan, "Gebelik kontrol", gorunen, kontrol_tarihi.strftime("%d/%m/%Y")))
         yaklasan_isler.sort(key=lambda item: item[0])
         return {
             "aktif": aktif,
@@ -9115,7 +9305,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             veri = form_verisi(pencere)
             if veri is None:
                 return
-            self.islem_kaydi_baslat(f"Aşı/prosedür eklendi: {kupe_no}")
+            self.islem_kaydi_baslat(f"Aşı/prosedür eklendi: {kupe_no}", hayvan_id=kupe_no)
             veri['id'] = uuid.uuid4().hex[:12]
             veri['kayit_tarihi'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
             hayvan['asi_prosedurler'].append(veri)
@@ -9134,7 +9324,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             veri = form_verisi(pencere)
             if veri is None:
                 return
-            self.islem_kaydi_baslat(f"Aşı/prosedür güncellendi: {kupe_no}")
+            self.islem_kaydi_baslat(f"Aşı/prosedür güncellendi: {kupe_no}", hayvan_id=kupe_no)
             eski = hayvan['asi_prosedurler'][idx]
             veri['id'] = eski.get('id') or uuid.uuid4().hex[:12]
             veri['kayit_tarihi'] = eski.get('kayit_tarihi', datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
@@ -9152,7 +9342,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 return
             if not messagebox.askyesno("Sil", "Seçili aşı/prosedür kaydı silinsin mi?", parent=pencere):
                 return
-            self.islem_kaydi_baslat(f"Aşı/prosedür silindi: {kupe_no}")
+            self.islem_kaydi_baslat(f"Aşı/prosedür silindi: {kupe_no}", hayvan_id=kupe_no)
             hayvan['asi_prosedurler'].pop(idx)
             hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
             if not self.veri_kaydet(kupe_no=kupe_no):
@@ -9369,7 +9559,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                     self.api_cevrimdisi = True
                     self._api_son_hata = str(e)
 
-        self.islem_kaydi_baslat(f"Tohumlama kaydı silindi: {kupe_no}")
+        self.islem_kaydi_baslat(f"Tohumlama kaydı silindi: {kupe_no}", hayvan_id=kupe_no)
         self.geri_al_etkilenenleri_isaretle(kupe_no)
         tohumlamalar.pop(idx)
         self.hayvan_gebelik_durumunu_senkronla(kupe_no)
@@ -9627,8 +9817,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         son_dogum_dt = self.tarih_coz(son_dogum_tarihi, "Son doğum tarihi", parent=parent)
         if son_dogum_dt is None:
             return None
-        if hayvan_dogum_dt and son_dogum_dt < hayvan_dogum_dt:
-            messagebox.showerror("Hata", "Son doğum tarihi, hayvanın doğum tarihinden önce olamaz.", parent=parent)
+        if hayvan_dogum_dt and (son_dogum_dt - hayvan_dogum_dt).days < 365:
+            messagebox.showerror("Hata", "Son doğum tarihinde anne en az 12 aylık olmalıdır.", parent=parent)
             return None
 
         dogumlar_listesi = []
@@ -9696,7 +9886,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         yeni_id = uuid.uuid4().hex
         gorunen_kupe = ciftlik_kupe if ciftlik_kupe else resmi_kupe
         yeni_fotograflar = list(getattr(self, "yeni_hayvan_foto_datas", []) or [])[:3]
-        self.islem_kaydi_baslat(f"Hayvan eklendi: {gorunen_kupe}")
+        self.islem_kaydi_baslat(f"Hayvan eklendi: {gorunen_kupe}", hayvan_id=yeni_id)
         
         self.hayvanlar[yeni_id] = {
             'kupe_no': gorunen_kupe, # Geriye dönük uyumluluk
@@ -9726,7 +9916,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         if getattr(self, "api_modu", False):
             self.hayvanlar[yeni_id]["_sync_is_create"] = True
         if getattr(self, "api_modu", False) and not self.offline_modda_mi():
-            self.hayvan_kaydet_arka_planda(yeni_id, gorunen_kupe)
+            self.hayvan_kaydini_tamamla(yeni_id, gorunen_kupe)
             return
 
         if not self.veri_kaydet(yeni_id):
@@ -9776,40 +9966,32 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         self.raporlari_guncelle()
         self.api_durum_guncelle()
 
-    def hayvan_kaydet_arka_planda(self, yeni_id, gorunen_kupe):
+    def hayvan_kaydini_tamamla(self, yeni_id, gorunen_kupe):
         self.geri_al_etkilenenleri_isaretle(yeni_id)
         geri_al_kaydi = self.geri_al_yigini[-1] if getattr(self, "geri_al_yigini", None) else None
         self._hayvan_kayit_devam_ediyor = True
         self.hayvan_kaydet_buton_durum(True)
 
-        def worker():
-            sonuc = {"ok": False, "cevrimdisi": False, "hata": None}
-            try:
-                sonuc["ok"] = bool(self.veri_kaydet(yeni_id, hata_mesaji_goster=False, ui_guncelle=False))
-                sonuc["cevrimdisi"] = self.offline_modda_mi()
-                if sonuc["ok"] and geri_al_kaydi is not None and not sonuc["cevrimdisi"]:
-                    surum = self._api_base_versions.get(str(yeni_id))
-                    if surum:
-                        geri_al_kaydi.setdefault("sonraki_surumler", {})[str(yeni_id)] = surum
-            except Exception as e:
-                sonuc["hata"] = e
-
-            def tamamla():
-                self._hayvan_kayit_devam_ediyor = False
-                self.hayvan_kaydet_buton_durum(False)
-                if sonuc["ok"]:
-                    self.hayvan_kayit_tamamlandi(gorunen_kupe, cevrimdisi=sonuc["cevrimdisi"])
-                else:
-                    self.api_durum_guncelle()
-                    mesaj = sonuc["hata"] or getattr(self, "_api_son_hata", None) or "Kayıt tamamlanamadı."
-                    messagebox.showerror("Kayıt Hatası", f"Hayvan kaydedilemedi:\n{mesaj}")
-
-            try:
-                self.ui_threadinde_calistir(tamamla)
-            except tk.TclError:
-                pass
-
-        threading.Thread(target=worker, daemon=True).start()
+        hata = None
+        kaydedildi = False
+        try:
+            kaydedildi = bool(self.veri_kaydet(yeni_id, hata_mesaji_goster=False, ui_guncelle=False))
+            cevrimdisi = self.offline_modda_mi()
+            if kaydedildi and geri_al_kaydi is not None and not cevrimdisi:
+                surum = self._api_base_versions.get(str(yeni_id))
+                if surum:
+                    geri_al_kaydi.setdefault("sonraki_surumler", {})[str(yeni_id)] = surum
+        except Exception as e:
+            hata = e
+        finally:
+            self._hayvan_kayit_devam_ediyor = False
+            self.hayvan_kaydet_buton_durum(False)
+        if kaydedildi:
+            self.hayvan_kayit_tamamlandi(gorunen_kupe, cevrimdisi=cevrimdisi)
+        else:
+            self.api_durum_guncelle()
+            mesaj = hata or getattr(self, "_api_son_hata", None) or "Kayıt tamamlanamadı."
+            messagebox.showerror("Kayıt Hatası", f"Hayvan kaydedilemedi:\n{mesaj}")
 
     def otomatik_cins_guncelle(self, mevcut_cins, yas_gun):
         return is_otomatik_cins_guncelle(mevcut_cins, yas_gun)
@@ -9839,10 +10021,11 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         tarih_dt = self.tarih_coz(tarih, "Tohumlama tarihi")
         if tarih_dt is None:
             return
-        dogum_dt = self.tarih_coz(hayvan.get('dogum_tarihi', ''), "Hayvan doğum tarihi")
-        if dogum_dt is None:
+        dogum_tarihi = str(hayvan.get('dogum_tarihi') or '').strip()
+        dogum_dt = self.tarih_coz(dogum_tarihi, "Hayvan doğum tarihi") if dogum_tarihi else None
+        if dogum_tarihi and dogum_dt is None:
             return
-        if tarih_dt < dogum_dt:
+        if dogum_dt and tarih_dt < dogum_dt:
             messagebox.showerror("İşlem Başarısız", "Tohumlama tarihi, hayvanın doğum tarihinden önce olamaz.")
             return
 
@@ -9850,7 +10033,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             messagebox.showerror("İşlem Başarısız", f"'{kupe_no}' küpeli hayvan ERKEK olduğu için tohumlama yapılamaz.")
             return
 
-        if cins in disi_cinsler:
+        if cins in disi_cinsler and dogum_dt:
             yas_gun_tohumlama = (tarih_dt - dogum_dt).days
             if yas_gun_tohumlama < 365:
                 messagebox.showerror("İşlem Başarısız", f"'{kupe_no}' küpeli hayvan tohumlama tarihinde 12 aylıktan küçük olduğu için tohumlama yapılamaz.\nTohumlama tarihindeki yaşı: {yas_gun_tohumlama // 30} ay")
@@ -9877,7 +10060,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         tohumlama_id = uuid.uuid4().hex[:12]
         tohumlama_bilgi = {'id': tohumlama_id, 'tarih': tarih, 'sekil': sekil, 'suni_isim': suni_isim, 'veteriner': veteriner or None, 'gebe_mi': None, 'kontrol_tarihi': None, 'gebelik_suresi': 283}
         
-        self.islem_kaydi_baslat(f"Tohumlama kaydı eklendi: {kupe_no}")
+        self.islem_kaydi_baslat(f"Tohumlama kaydı eklendi: {kupe_no}", hayvan_id=kupe_no)
         self.hayvanlar[kupe_no]['tohumlamalar'].append(tohumlama_bilgi)
         self.hayvanlar[kupe_no]['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         if not self.veri_kaydet(kupe_no=kupe_no, ui_guncelle=False):
@@ -9918,7 +10101,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             return False
 
         sonuc_metin = "pozitif" if sonuc else "negatif"
-        self.islem_kaydi_baslat(f"Gebelik {sonuc_metin} işlendi: {gorunen}")
+        self.islem_kaydi_baslat(f"Gebelik {sonuc_metin} işlendi: {gorunen}", hayvan_id=kupe_no)
         son_tohumlama.update({
             'gebe_mi': bool(sonuc),
             'kontrol_tarihi': datetime.now().strftime("%d/%m/%Y"),
@@ -10170,11 +10353,19 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         return cevaplar
 
     def dogum_islemi_kaydet(self, anne_id, tarih, yavru_bilgileri):
+        if getattr(self, "api_modu", False) and getattr(self, "api_kullanici", None):
+            try:
+                self.senkron_hesabini_dogrula()
+            except ApiHatasi as hata:
+                self.mesaj_kutusu_goster("warning", "Bekleyen Kayıtlar", str(hata))
+                return None
         onceki_anne = copy.deepcopy(self.hayvanlar[anne_id])
         anne_dogum = tarih_oku(onceki_anne.get("dogum_tarihi"))
         dogum = tarih_oku(tarih)
         if not dogum or (anne_dogum and dogum <= anne_dogum):
             raise ValueError("Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.")
+        if anne_dogum and (dogum - anne_dogum).days < 365:
+            raise ValueError("Doğum tarihinde anne en az 12 aylık olmalıdır.")
         dogum_id = uuid.uuid4().hex
         ciftlik_id = onceki_anne.get("ciftlik_id") or (getattr(self, "api_kullanici", None) or {}).get("ciftlik_id")
         if self.admin_mi():
@@ -10337,11 +10528,14 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                     return
                 
                 anne_hayvan = self.hayvanlar[anne_kupe]
-                anne_dogum_dt = self.tarih_coz(anne_hayvan.get('dogum_tarihi', ''), "Anne doğum tarihi", parent=dogum_window)
-                if anne_dogum_dt is None:
+                anne_dogum_tarihi = str(anne_hayvan.get('dogum_tarihi') or '').strip()
+                anne_dogum_dt = self.tarih_coz(anne_dogum_tarihi, "Anne doğum tarihi", parent=dogum_window) if anne_dogum_tarihi else None
+                if anne_dogum_tarihi and anne_dogum_dt is None:
                     return
-                if dogum_dt <= anne_dogum_dt:
+                if anne_dogum_dt and dogum_dt <= anne_dogum_dt:
                     return messagebox.showerror("Hata", "Doğum tarihi, annenin kendi doğum tarihinden sonra olmalıdır.", parent=dogum_window)
+                if anne_dogum_dt and (dogum_dt - anne_dogum_dt).days < 365:
+                    return messagebox.showerror("Hata", "Doğum tarihinde anne en az 12 aylık olmalıdır.", parent=dogum_window)
                 if anne_hayvan.get('gebelik_tarihi'):
                     gebelik_dt = self.tarih_coz(anne_hayvan['gebelik_tarihi'], "Gebelik başlangıç tarihi", parent=dogum_window)
                     if gebelik_dt is None:
@@ -10388,7 +10582,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         if kupe_no not in self.hayvanlar: return
         
         hayvan = self.hayvanlar[kupe_no]
-        self.islem_kaydi_baslat(f"Kuruya ayrıldı: {kupe_no}")
+        self.islem_kaydi_baslat(f"Kuruya ayrıldı: {kupe_no}", hayvan_id=kupe_no)
 
         dogum = son_dogum_kaydi(hayvan, sadece_acik=True)
         if dogum is not None:
@@ -10408,8 +10602,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         self.raporlari_guncelle()
 
     def hayvan_oldu(self, kupe_no, pencere):
-        if messagebox.askyesno("Onay", f"{kupe_no} numaralı hayvanın öldüğünü onaylıyor musunuz?\nBu işlem geri alınamaz!"):
-            self.islem_kaydi_baslat(f"Öldü işaretlendi: {kupe_no}")
+        if messagebox.askyesno("Onay", f"{kupe_no} numaralı hayvanın öldüğünü onaylıyor musunuz?"):
+            self.islem_kaydi_baslat(f"Öldü işaretlendi: {kupe_no}", hayvan_id=kupe_no)
             self.hayvanlar[kupe_no].update({
                 'olu': True, 'olum_tarihi': datetime.now().strftime("%d/%m/%Y"), 'durum': 'Ölü', 'gebe_mi': False,
                 'gebelik_tarihi': None, 'aktif_tohumlama_id': None,
@@ -10428,6 +10622,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             return
         
         kilo_str = simpledialog.askstring("Kesim Kilogramı", "Hayvanın kesildiği ağırlığı (kg) girin:", parent=pencere)
+        if kilo_str is None:
+            return
+        if not kilo_str.strip():
+            return messagebox.showwarning("Kesim Kilogramı", "Ağırlık girilmediği için kesim kaydı yapılmadı.", parent=pencere)
         
         if kilo_str:
             try:
@@ -10438,7 +10636,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 return
             
             hayvan = self.hayvanlar[kupe_no]
-            self.islem_kaydi_baslat(f"Kesildi işaretlendi: {kupe_no}")
+            self.islem_kaydi_baslat(f"Kesildi işaretlendi: {kupe_no}", hayvan_id=kupe_no)
             kesim_yasi_gun = hayvan.get('yas_gun', 0)
             
             kesim_bilgisi = {"tarih": datetime.now().strftime("%d/%m/%Y"), "kilo": kilo, "yas_gun": kesim_yasi_gun}
@@ -10474,7 +10672,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         )
         bugun = datetime.now().strftime("%d/%m/%Y")
         hayvan = self.hayvanlar[kupe_no]
-        self.islem_kaydi_baslat(f"Satıldı işaretlendi: {gorunen}")
+        self.islem_kaydi_baslat(f"Satıldı işaretlendi: {gorunen}", hayvan_id=kupe_no)
         satis_bilgisi = {"tarih": bugun}
         if not_metin:
             satis_bilgisi["not"] = not_metin.strip()
@@ -10510,7 +10708,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             return
         uyari = f"DİKKAT!\n\n{kupe_no} küpeli hayvan aktif sürüden arşive alınacak.\n\nKayıt geçmişi korunur; hayvan listesinde sadece 'Arşivli' filtresinde görünür."
         if messagebox.askyesno("Hayvan Arşivleme Onayı", uyari):
-            self.islem_kaydi_baslat(f"Hayvan arşive alındı: {kupe_no}")
+            self.islem_kaydi_baslat(f"Hayvan arşive alındı: {kupe_no}", hayvan_id=kupe_no)
             self.hayvanlar[kupe_no].update({
                 'arsivli': True,
                 'arsiv_tarihi': datetime.now().strftime("%d/%m/%Y"),
@@ -10547,7 +10745,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             parent=pencere or self.root,
         ):
             return
-        self.islem_kaydi_baslat(f"Hayvan arşivden çıkarıldı: {gorunen}")
+        self.islem_kaydi_baslat(f"Hayvan arşivden çıkarıldı: {gorunen}", hayvan_id=kupe_no)
         hayvan['arsivli'] = False
         hayvan['arsiv_tarihi'] = None
         hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
@@ -10591,7 +10789,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                 return
             self.hayvan_fotograflari_ata(hayvan, mevcut_fotograflar + yeni_fotograflar)
             hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-            self.islem_kaydi_baslat(f"Hayvan fotoğrafı eklendi: {gorunen} ({len(yeni_fotograflar)} adet)")
+            self.islem_kaydi_baslat(f"Hayvan fotoğrafı eklendi: {gorunen} ({len(yeni_fotograflar)} adet)", hayvan_id=kupe_no)
             if not self.veri_kaydet(kupe_no=kupe_no):
                 self.kayit_basarisizsa_ui_yenile()
                 return
@@ -10621,7 +10819,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         fotograflar.pop(foto_index)
         self.hayvan_fotograflari_ata(hayvan, fotograflar)
         hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-        self.islem_kaydi_baslat(f"Hayvan fotoğrafı silindi: {gorunen}")
+        self.islem_kaydi_baslat(f"Hayvan fotoğrafı silindi: {gorunen}", hayvan_id=kupe_no)
         if not self.veri_kaydet(kupe_no=kupe_no):
             self.kayit_basarisizsa_ui_yenile()
             return
@@ -10788,7 +10986,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                     return False
                 self.api_baglanti_durumu_ata("offline", hata)
 
-        self.islem_kaydi_baslat(f"Doğum kaydı silindi: {self.hayvan_gorunen_kupe(h_id, hayvan)}")
+        self.islem_kaydi_baslat(f"Doğum kaydı silindi: {self.hayvan_gorunen_kupe(h_id, hayvan)}", hayvan_id=h_id)
         self.geri_al_etkilenenleri_isaretle(h_id)
         yeni_hayvan = {
             **hayvan,
@@ -10950,6 +11148,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         foto_preview = tk.Label(foto_frame, text="Fotoğraf yok", bg=self.renkler["kart_ikincil"], fg=self.renkler["muted"], width=22, height=5, highlightthickness=1, highlightbackground=self.renkler["kenarlik"])
         foto_preview.grid(row=0, column=1, sticky="w")
         duzenle_fotograflar = self.hayvan_fotograflari(hayvan)
+        foto_degisti = False
         self.foto_onizleme_guncelle(foto_preview, duzenle_fotograflar[0] if duzenle_fotograflar else None, max_size=(160, 100))
         foto_sayac_label = tk.Label(foto_frame, text=f"{len(duzenle_fotograflar)}/3 fotoğraf", bg=self.renkler["kart_arkaplan"], fg=self.renkler["muted"], font=('Segoe UI', 9, 'bold'))
         foto_sayac_label.grid(row=1, column=1, sticky="w", pady=(6, 0))
@@ -10958,13 +11157,12 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
         self.themed_widgets.append((foto_btn, 'kart'))
 
         def duzenle_foto_onizleme():
-            fotograflar = self.hayvan_fotograflari(hayvan)
-            self.foto_onizleme_guncelle(foto_preview, fotograflar[0] if fotograflar else None, max_size=(160, 100))
-            foto_sayac_label.config(text=f"{len(fotograflar)}/3 fotoğraf")
+            self.foto_onizleme_guncelle(foto_preview, duzenle_fotograflar[0] if duzenle_fotograflar else None, max_size=(160, 100))
+            foto_sayac_label.config(text=f"{len(duzenle_fotograflar)}/3 fotoğraf")
 
         def foto_sec():
-            fotograflar = self.hayvan_fotograflari(hayvan)
-            if len(fotograflar) >= 3:
+            nonlocal foto_degisti
+            if len(duzenle_fotograflar) >= 3:
                 return messagebox.showwarning("Fotoğraf", "Bu hayvan için en fazla 3 fotoğraf eklenebilir.", parent=pencere)
             dosya = filedialog.askopenfilename(
                 title="Hayvan fotoğrafı seç",
@@ -10974,36 +11172,45 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             if not dosya:
                 return
             try:
-                self.hayvan_fotograflari_ata(hayvan, fotograflar + [self.foto_data_olustur(dosya)])
-                hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+                duzenle_fotograflar.append(self.foto_data_olustur(dosya))
+                foto_degisti = True
                 duzenle_foto_onizleme()
             except Exception as e:
                 messagebox.showerror("Fotoğraf", f"Fotoğraf eklenemedi:\n{e}", parent=pencere)
 
         def foto_kaldir():
-            self.hayvan_fotograflari_ata(hayvan, [])
-            hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+            nonlocal foto_degisti
+            duzenle_fotograflar.clear()
+            foto_degisti = True
             duzenle_foto_onizleme()
 
         self.modern_buton(foto_btn, "Fotoğraf Ekle", foto_sec, purpose='primary', small=True).pack(pady=(0, 6))
         self.modern_buton(foto_btn, "Tümünü Kaldır", foto_kaldir, purpose='default', small=True).pack()
 
         def genel_kaydet():
+            nonlocal hayvan, foto_degisti
+            hayvan = self.hayvanlar.get(kupe_no)
+            if hayvan is None:
+                return messagebox.showwarning("Hayvan Kaydı", "Bu hayvan artık listede bulunmuyor.", parent=pencere)
             yeni_resmi = resmi_kupe_entry.get().strip().upper()
             yeni_ciftlik = ciftlik_kupe_entry.get().strip().upper()
             dogum_tarihi = dogum_entry.get().strip()
             yeni_cins = cins_combo.get().strip()
             yeni_irk = irk_combo.get().strip()
             anne_kupe = anne_entry.get().strip().upper()
-            if not dogum_tarihi or not yeni_cins:
-                return messagebox.showerror("Hata", "Doğum tarihi ve cins zorunludur.", parent=pencere)
+            if not yeni_cins:
+                return messagebox.showerror("Hata", "Cins zorunludur.", parent=pencere)
+            eski_dogum_tarihi = str(hayvan.get('dogum_tarihi') or '').strip()
+            eski_anne_kupe = str(hayvan.get('anne_kupe') or '').strip().upper()
+            if anne_kupe and not dogum_tarihi and (eski_dogum_tarihi or anne_kupe != eski_anne_kupe):
+                return messagebox.showerror("Hata", "Anne küpesi girilmişse doğum tarihi zorunludur.", parent=pencere)
             if not yeni_resmi and not yeni_ciftlik:
                 return messagebox.showerror("Hata", "En az bir küpe numarası (Resmi veya Çiftlik) girmelisiniz.", parent=pencere)
             if self.kupe_cakismasi_var(yeni_resmi, yeni_ciftlik, haric_id=kupe_no, ciftlik_id=hayvan.get('ciftlik_id')):
                 return messagebox.showerror("Hata", "Bu küpe numaralarından biri başka bir hayvanda kayıtlı.", parent=pencere)
                 
-            dogum_dt = self.tarih_coz(dogum_tarihi, "Doğum tarihi", parent=pencere)
-            if dogum_dt is None:
+            dogum_dt = self.tarih_coz(dogum_tarihi, "Doğum tarihi", parent=pencere) if dogum_tarihi else None
+            if dogum_tarihi and dogum_dt is None:
                 return
 
             yeni_dogumlar = None
@@ -11034,7 +11241,11 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                     if acik:
                         acik['laktasyon_bitis_tarihi'] = datetime.now().strftime("%d/%m/%Y")
 
-            self.islem_kaydi_baslat(f"Genel bilgiler düzenlendi: {kupe_no}")
+            self.islem_kaydi_baslat(f"Genel bilgiler düzenlendi: {kupe_no}", hayvan_id=kupe_no)
+            foto_alanlari = ("foto_paths", "foto_path", "foto_urls", "foto_url", "foto_datas", "foto_data")
+            onceki_foto = {alan: copy.deepcopy(hayvan[alan]) for alan in foto_alanlari if alan in hayvan}
+            if foto_degisti:
+                self.hayvan_fotograflari_ata(hayvan, duzenle_fotograflar)
             hayvan['resmi_kupe_no'] = yeni_resmi
             hayvan['ciftlik_kupe_no'] = yeni_ciftlik
             hayvan['dogum_tarihi'] = dogum_tarihi
@@ -11043,7 +11254,10 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             hayvan['anne_kupe'] = anne_kupe
             if yeni_dogumlar is not None:
                 hayvan['dogumlar'] = yeni_dogumlar
-            hayvan['yas_gun'] = (datetime.now() - dogum_dt).days
+            if dogum_dt:
+                hayvan['yas_gun'] = (datetime.now() - dogum_dt).days
+            elif eski_dogum_tarihi:
+                hayvan.update(yas_gun=0, yas_yil=0, yas_ay=0)
             if yeni_cins in ["Erkek Buzağı", "Dana"]:
                 hayvan['gebe_mi'] = False
                 hayvan['gebelik_tarihi'] = None
@@ -11051,8 +11265,16 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             self.hayvan_gebelik_durumunu_senkronla(kupe_no)
             hayvan['son_guncelleme'] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
             if not self.veri_kaydet(kupe_no=kupe_no):
+                if foto_degisti and self.hayvanlar.get(kupe_no) is hayvan:
+                    for alan in foto_alanlari:
+                        hayvan.pop(alan, None)
+                    hayvan.update(onceki_foto)
                 self.kayit_basarisizsa_ui_yenile()
                 return
+            foto_degisti = False
+            hayvan = self.hayvanlar.get(kupe_no, hayvan)
+            duzenle_fotograflar[:] = self.hayvan_fotograflari(hayvan)
+            duzenle_foto_onizleme()
             self.ekranlari_guncelle()
             messagebox.showinfo("Başarılı", "Genel bilgiler güncellendi.", parent=pencere)
 
@@ -11151,7 +11373,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
                         parent=dialog,
                     )
 
-                self.islem_kaydi_baslat(f"Tohumlama düzenlendi: {kupe_no}")
+                self.islem_kaydi_baslat(f"Tohumlama düzenlendi: {kupe_no}", hayvan_id=kupe_no)
                 kayit['tarih'] = tarih
                 kayit['sekil'] = sekil
                 kayit['suni_isim'] = suni_entry.get().strip() if sekil == "Suni" else ""
@@ -12294,7 +12516,7 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
 
     def uyarilari_guncelle(self):
         uyarilar, uyari_metni = [], ""
-        for kupe_no, hayvan in self.hayvanlar.items():
+        for kupe_no, hayvan in tuple(self.hayvanlar.items()):
             if hayvan.get('arsivli', False) or hayvan.get('olu', False) or hayvan.get('kesildi', False) or hayvan.get('satildi', False):
                 continue
             aktif_tohumlama_id = hayvan.get('aktif_tohumlama_id')
@@ -12486,6 +12708,8 @@ class HayvanTakipSistemi(CiftlikEkEkranlari):
             self.uyari_thread_running = False
 
     def uygulamayi_kapat(self):
+        if getattr(self, "_api_istegi_bekleniyor", False):
+            return
         self._kapanis_istegi = True
         self.uyari_thread_running = False
         self._cancel_tracked_afters()
